@@ -160,7 +160,7 @@ npm test      # 可选：157 条测试
 | 现象 | 在哪看到 | 发生了什么 |
 | --- | --- | --- |
 | 系统提示多一段静态说明 | 会话的系统提示 | Zone 0 注入 `ctx-vm:protocol`，告诉模型「被折页的内容可以检索回来」 |
-| 大的工具输出变成一张卡片 | 某条 `tool/result` | 超过 `minBytes`/`minLines` 的输出被归档到磁盘，原位置换成含首尾行、错误帧与 `obj:<哈希>` 句柄的卡片 |
+| 大的工具输出变成一张卡片 | 某条 `tool/result` | 超过 `minBytes` 的输出被归档到磁盘，原位置换成含首尾行、错误帧与 `obj:<哈希>` 句柄的卡片 |
 | 「不变」的一行提示 | 第二次 `read` 同一个文件 | 文件没改过就不再重复打印全文，只回一行 `unchanged`（已外置的文件会直接给出归档句柄） |
 | 能全文搜索历史 | 让模型调 `ctx_recall({ query: "..." })` | 归档内容进了本地 FTS5 索引，驼峰与下划线会被拆开检索 |
 | 插件页多了一个配置表单 | 插件 → `dsh-ctx-vm` | 16 个热生效字段，改完保存立即生效 |
@@ -192,7 +192,6 @@ npm test      # 可选：157 条测试
 | `cadoc` | `cadoc.cachePriceRatio` | `number` | `0.02` | 缓存读 / 全价输入比 `α`（DeepSeek 约 `0.02`，OpenAI/Anthropic 约 `0.10`） |
 | `objectify` | `objectify.enabled` | `boolean` | `true` | 是否在诞生点将大工具输出外置为对象卡片 |
 | `objectify` | `objectify.minBytes` | `number` | `4096` | 触发外置的最小字节数 |
-| `objectify` | `objectify.minLines` | `number` | `60` | 触发外置的最小行数 |
 | `objectify` | `objectify.exemptReadMaxBytes` | `number` | `8192` | 首次 `read` 保持原文内联的字节上限 |
 | `dedupe` | `dedupe.enabled` | `boolean` | `true` | 是否拦截未修改文件的重复读取 |
 | `logging` | `logging` | `enum` | `error` | 日志级别：`silent` \| `error` \| `info` \| `debug` |

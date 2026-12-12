@@ -124,7 +124,9 @@ export function renderObjectCard(input: CardInput, options: CardOptions = DEFAUL
   const raw = splitLines(input.text)
   const prose = isProse(input.tool)
   const lines = prose ? stripReadEnvelope(raw) : raw
-  const header = `[ctx-vm] archived ${input.tool}${input.argsLabel.length > 0 ? ` ${input.argsLabel}` : ''} — ${input.bytes} bytes / ${raw.length} lines, handle obj:${handle}`
+  // Count what the card actually shows: for prose the envelope is not content,
+  // and a header that disagrees with head + omitted + tail reads as a bug.
+  const header = `[ctx-vm] archived ${input.tool}${input.argsLabel.length > 0 ? ` ${input.argsLabel}` : ''} — ${input.bytes} bytes / ${lines.length} lines, handle obj:${handle}`
 
   const errorHits: Array<{ line: number; text: string }> = []
   // Prose is not program output: "cannot" and "not found" appear in ordinary

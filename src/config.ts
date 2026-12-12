@@ -12,8 +12,6 @@ export interface ObjectifyConfig {
   enabled: boolean
   /** Byte threshold for generic tool output. */
   minBytes: number
-  /** Line threshold for generic tool output. */
-  minLines: number
   /** `read` results up to this many bytes stay inline on first read. */
   exemptReadMaxBytes: number  /** Leading lines quoted in the card. */
   headLines: number
@@ -121,7 +119,6 @@ const ConfigSchema = Schema.object({
   objectify: Schema.object({
     enabled: Schema.boolean().default(true).volatile(),
     minBytes: positiveInt(4096).volatile(),
-    minLines: positiveInt(60).volatile(),
     exemptReadMaxBytes: positiveInt(8192).volatile(),
     headLines: positiveInt(8),
     tailLines: positiveInt(6),

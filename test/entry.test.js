@@ -138,13 +138,26 @@ test('an old read outside the active window is returned again in full', () => {
   }
 })
 
-test('a partial read never touches the ledger', () => {
+test('a repeated partial read collapses to a notice', () => {
   const h = harness()
   try {
     const exec = { name: 'read', arguments: { path: 'C:/src/big.ts', offset: 10, limit: 20 } }
     const first = run(h, exec, result('sliced\n'), accept(), 12)
     const second = run(h, exec, result('sliced\n'), accept(), 14)
     assert.equal(first.content, undefined)
+    // The same range twice is byte-identical: the model still has it above.
+    assert.match(second.content?.[0]?.text ?? '', /unchanged/)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('two different ranges never claim to be unchanged', () => {
+  const h = harness()
+  try {
+    run(h, { name: 'read', arguments: { path: 'C:/src/big.ts', offset: 1, limit: 20 } }, result('same text\n'), accept(), 12)
+    const second = run(h, { name: 'read', arguments: { path: 'C:/src/big.ts', offset: 40, limit: 20 } }, result('same text\n'), accept(), 14)
+    // Same path, different slice: the ledger key carries the range.
     assert.equal(second.content, undefined)
   } finally {
     h.cleanup()

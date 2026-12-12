@@ -61,11 +61,21 @@ function readPathOf(result: ToolExecutionResult, args: unknown): string | undefi
   return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
 }
 
-/** A partial read (`offset`/`limit`) never participates in the ledger. */
-function isPartialRead(args: unknown): boolean {
-  if (args === null || typeof args !== 'object') return false
+/**
+ * Ledger suffix for a partial read.
+ *
+ * A range read used to skip the ledger outright, so the same 65 lines read three
+ * times produced a full card three times. Two different ranges must not claim to
+ * be "unchanged" relative to each other, but one range is byte-identical to
+ * itself — so the range belongs in the key rather than in a veto.
+ */
+function readRangeKey(args: unknown): string {
+  if (args === null || typeof args !== 'object') return ''
   const record = args as Record<string, unknown>
-  return record['offset'] !== undefined || record['limit'] !== undefined
+  const offset = record['offset']
+  const limit = record['limit']
+  if (offset === undefined && limit === undefined) return ''
+  return `@${String(offset ?? 1)}:${String(limit ?? 'end')}`
 }
 
 /** Replace text content while preserving every other decision field. */
@@ -114,11 +124,13 @@ export function applyDedupe(
   headSeq: number,
   activeWindow: number,
   handle?: string,
+  /** Ledger key; a range read carries its range so ranges never collide. */
+  ledgerKey: string = path,
 ): DedupeOutcome | undefined {
   const bytes = Buffer.byteLength(text, 'utf8')
   const hash = sha256Hex(text)
-  const previous = store.getRead(path)
-  store.setRead(path, hash, headSeq, bytes, handle)
+  const previous = store.getRead(ledgerKey)
+  store.setRead(ledgerKey, hash, headSeq, bytes, handle)
   if (previous === undefined) return undefined
   // The earlier read was externalized into a card, so those bytes never entered
   // the conversation. Claiming "already above" would send the model hunting for
@@ -215,10 +227,10 @@ export function transformToolResult(
       return payload
     }
 
-    if (deps.config.dedupe.enabled && exec.name === 'read' && !result.isError && !isPartialRead(exec.arguments)) {
+    if (deps.config.dedupe.enabled && exec.name === 'read' && !result.isError) {
       const path = readPathOf(result, exec.arguments)
       if (path !== undefined) {
-        const outcome = applyDedupe(store, path, text, headSeq, deps.config.dedupe.activeWindowEvents, handle)
+        const outcome = applyDedupe(store, path, text, headSeq, deps.config.dedupe.activeWindowEvents, handle, path + readRangeKey(exec.arguments))
         if (outcome?.kind === 'unchanged') return withText(decision, outcome.notice)
         if (outcome?.kind === 'changed') {
           const full = `${outcome.notice}\n\n${text}`
