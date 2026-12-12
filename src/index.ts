@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Config, liveConfig, type CtxVmConfig } from './config.ts'
 import { resolveArchiveDir, StoreRegistry } from './core/store.ts'
+import { rotCeiling } from './core/usage.ts'
 import { diagLine } from './diag.ts'
 import { Logger } from './log.ts'
 import { installEntryDefence } from './seams/post-execute.ts'
@@ -155,6 +156,21 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
           foldApply: config.fold.apply,
           logging: config.logging,
         }),
+        // Report the split between what the model actually receives and what a
+        // fold can steer. Without it a large tool surface looks like a plugin
+        // that stopped working.
+        promptView: (sessionId: string) => {
+          const tracker = trackers.peek(sessionId)
+          if (tracker === undefined) return undefined
+          return {
+            lastPrompt: tracker.usage.lastPromptTokens,
+            ceiling: rotCeiling(
+              tracker.usage.contextWindow,
+              config.cadoc.contextWindowRatio,
+              config.cadoc.absoluteRotCap,
+            ),
+          }
+        },
       })
     })
   })

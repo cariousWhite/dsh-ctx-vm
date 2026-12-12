@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { evaluateGate, breakEvenTokens, netBenefit } from '../lib/core/gate.js'
+import { evaluateGate, breakEvenTokens, netBenefit, baseHeavy } from '../lib/core/gate.js'
 
-/** Shared shape; only the price ratio changes between the two cards. */
-const base = {
+/** Shared shape; only the price ratio changes between the two cards. */const base = {
   residualTurns: 12,
   suffixTokens: 2_000,
   cacheWriteRatio: 1,
@@ -110,4 +109,16 @@ test('an expensive cache write (Anthropic 1.25x) raises the bar', () => {
   const cheap = breakEvenTokens({ residualTurns: 12, suffixTokens: 10_000, cachePriceRatio: 0.1, cacheWriteRatio: 1, foldCostTokens: 1_500 })
   const pricey = breakEvenTokens({ residualTurns: 12, suffixTokens: 10_000, cachePriceRatio: 0.1, cacheWriteRatio: 1.25, foldCostTokens: 1_500 })
   assert.ok(pricey > cheap, 'a 1.25x cache write must require a bigger batch')
+})
+
+test('a base that dominates the ceiling is flagged, not compensated', () => {
+  // The base is reported so a structural breach stops looking like a failure, but
+  // the gate keeps comparing the real prompt: folding the base out of the
+  // comparison would let a 128k route drift to 64% of its window unnoticed.
+  assert.equal(baseHeavy(24_000, 250_000), false)
+  assert.equal(baseHeavy(174_999, 250_000), false)
+  assert.equal(baseHeavy(175_000, 250_000), true, '70% of the ceiling is the line')
+  assert.equal(baseHeavy(40_000, 57_600), false, 'just under 70% of a 128k-route cap')
+  assert.equal(baseHeavy(41_000, 57_600), true, 'a 128k route has little room')
+  assert.equal(baseHeavy(1_000, 0), false, 'a zero ceiling has no ratio')
 })

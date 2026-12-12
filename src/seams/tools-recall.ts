@@ -136,7 +136,7 @@ export function resolveHandle(registry: StoreRegistry, sessionId: string, handle
 }
 
 /** Execute one recall call against the archive. */
-export function recall(registry: StoreRegistry, sessionId: string, args: RecallArgs, sessionView?: unknown, zone?: { tailTurns: number; retainTokens: number }, getLlm?: () => unknown, configView?: () => Record<string, unknown>): RecallValue {
+export function recall(registry: StoreRegistry, sessionId: string, args: RecallArgs, sessionView?: unknown, zone?: { tailTurns: number; retainTokens: number }, getLlm?: () => unknown, configView?: () => Record<string, unknown>, promptView?: (sessionId: string) => { lastPrompt: number; ceiling: number } | undefined): RecallValue {
   const limit = Math.min(Math.max(1, Math.floor(args.limit ?? DEFAULT_LIMIT)), MAX_LIMIT)
   const offset = Math.max(1, Math.floor(args.offset ?? 1))
   if (typeof args.id === 'string' && args.id.length > 0) {
@@ -191,6 +191,17 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
         })
         .join(' ')
       lines.unshift(zones)
+      // The cap can only govern the events the plugin is able to fold. When a
+      // profile carries a large tool surface, the static base alone can approach
+      // or exceed the cap, and a bare "over the ceiling" reading would look like
+      // a broken plugin instead of an unreachable target.
+      const prompt = promptView?.(sessionId)
+      if (prompt !== undefined && prompt.lastPrompt > 0) {
+        const events = [...totals.values()].reduce((sum, bucket) => sum + bucket.tokens, 0)
+        const overhead = Math.max(0, prompt.lastPrompt - events)
+        const heavy = overhead >= prompt.ceiling * 0.7 && prompt.ceiling > 0 ? ' base-heavy' : ''
+        lines.unshift(`prompt last=${prompt.lastPrompt} events=${events} overhead=${overhead} ceiling=${prompt.ceiling}${heavy}`)
+      }
     }
     return { kind: 'status', id: '', lines: lines.length, totalLines: lines.length, truncated: false, text: lines.join('\n') }
   }
@@ -206,7 +217,7 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
 }
 
 /** Mount the tool; returns its disposer. */
-export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry; log: Logger; zone?: { tailTurns: number; retainTokens: number }; getLlm?: () => unknown; configView?: () => Record<string, unknown> }): () => void {
+export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry; log: Logger; zone?: { tailTurns: number; retainTokens: number }; getLlm?: () => unknown; configView?: () => Record<string, unknown>; promptView?: (sessionId: string) => { lastPrompt: number; ceiling: number } | undefined }): () => void {
   const tools = ctx.get('tools')
   if (tools === undefined) {
     deps.log.info('tools service unavailable; ctx_recall not registered')
@@ -227,7 +238,7 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
     execute: async (args: unknown, exec: { agent?: { session?: { id: unknown } } }): Promise<RecallValue> => {
       const session = exec.agent?.session
       if (session === undefined) throw new Error('ctx_recall requires an owning agent session')
-      return recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView)
+      return recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
     },
   })
 }

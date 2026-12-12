@@ -85,6 +85,20 @@ export function breakEvenTokens(
  * fires when the projected post-fold size lands at or below the ceiling; when it
  * cannot, the ordinary economy test decides.
  */
+/**
+ * True when the static prompt base is large enough that folding can barely move
+ * the number the gate compares.
+ *
+ * Tool schemas, the skills catalog and the system prompt ride in every request
+ * and no fold can remove one of them, so in that regime a persistent "over the
+ * ceiling" reading is structural rather than a plugin failure. It is reported,
+ * never compensated: folding the base out of the comparison would let the real
+ * prompt drift past a 128k window before the gate noticed.
+ */
+export function baseHeavy(overheadTokens: number, ceiling: number): boolean {
+  return ceiling > 0 && overheadTokens >= ceiling * 0.7
+}
+
 export function evaluateGate(input: GateInput): GateVerdict {
   const breakEven = breakEvenTokens(input)
   if (input.savedTokens <= 0) {

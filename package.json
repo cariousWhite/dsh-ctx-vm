@@ -1,6 +1,6 @@
 {
   "name": "dsh-ctx-vm",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Virtual context memory for DeepSeek Harness: lossless CAS archive, prefix-stable 4-zone projection and cache-economy-gated folding",
   "type": "module",
   "license": "MIT",

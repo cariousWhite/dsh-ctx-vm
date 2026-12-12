@@ -14,7 +14,7 @@ import type { TrackerRegistry } from '../state.ts'
 import { SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens, truncateToTokens } from '../core/tokens.ts'
 import { captureBaseline, commitFold, materializeFold, planFoldDraft, renderFoldAggregate } from '../core/fold.ts'
-import { evaluateGate } from '../core/gate.ts'
+import { evaluateGate, baseHeavy } from '../core/gate.ts'
 import { evaluateReplace } from '../core/planner.ts'
 import { projectSession, textOfEvent, type ProjectEvent } from '../core/project.ts'
 import { rotCeiling } from '../core/usage.ts'
@@ -162,6 +162,14 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
   // which is exactly the turn where the ceiling matters.
   const projectedTokens = nodes.reduce((total, node) => total + node.estTokens, 0)
   const totalTokens = Math.max(tracker.usage.lastPromptTokens, projectedTokens)
+  // Tool schemas, the skills catalog and the system prompt ride in every prompt
+  // but no fold can ever remove them. That base is measured and reported, never
+  // folded out of the comparison: raising the ceiling by the base would judge the
+  // gate on `events` alone, which on a 128k route (cap 58k) would let the real
+  // prompt reach 64% of the window before anything fired. A profile where the base
+  // dominates is flagged instead, so the reading stops looking like a failure.
+  const overheadTokens = Math.max(0, tracker.usage.lastPromptTokens - projectedTokens)
+  const baseNote = baseHeavy(overheadTokens, ceiling) ? ' base-heavy' : ''
   if (!force) {
     const verdict = evaluateGate({
       residualTurns: deps.config.cadoc.residualTurns,
@@ -178,7 +186,7 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
       store.bumpStat('folds_declined')
       deps.log.debug(`fold declined (${verdict.reason}); net=${Math.round(verdict.netBenefit)}`)
       deps.diag?.(
-        `fold declined sid=${session.id.slice(0, 8)} reason=${verdict.reason} total=${totalTokens} saved=${Math.round(evaluation.savedTokensPerTurn)} suffix=${Math.round(evaluation.bustedSuffixTokens)} ceiling=${Math.round(ceiling)} minBatch=${deps.config.cadoc.minBatchTokens} net=${Math.round(verdict.netBenefit)}`,
+        `fold declined sid=${session.id.slice(0, 8)} reason=${verdict.reason} total=${totalTokens} events=${projectedTokens} overhead=${overheadTokens} saved=${Math.round(evaluation.savedTokensPerTurn)} suffix=${Math.round(evaluation.bustedSuffixTokens)} ceiling=${Math.round(ceiling)}${baseNote} minBatch=${deps.config.cadoc.minBatchTokens} net=${Math.round(verdict.netBenefit)}`,
       )
       return undefined
     }

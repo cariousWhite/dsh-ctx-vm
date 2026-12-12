@@ -143,7 +143,7 @@ const ConfigSchema = Schema.object({
     cacheWriteRatio: Schema.number().default(1).min(0).max(4),
     inputPricePerMTok: Schema.number().default(0.27).min(0),
     residualTurns: positiveInt(12).volatile(),
-    absoluteRotCap: positiveInt(140_000).volatile(),
+    absoluteRotCap: positiveInt(250_000).volatile(),
     contextWindowRatio: Schema.number().default(0.45).min(0.05).max(1).volatile(),
     foldCostTokens: positiveInt(1500),
     minBatchTokens: positiveInt(20_000).volatile(),
