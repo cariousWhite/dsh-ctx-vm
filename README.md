@@ -148,10 +148,20 @@ npm test      # 可选：157 条测试
 
 本插件默认以 **`fold.apply: false`** 启动。原因是 DSH 标准预设自带宿主 compactor，**两个写入者同时改写同一会话 surface 会产生竞争**。
 
-开启完整折页功能的步骤：
+开启完整折页功能的步骤，**顺序不要反**（先关压缩再开折页，否则会有一小段双写窗口）：
 
-1. 在当前 DSH profile 的补丁配置中**禁用宿主内置 compactor**（避免双写竞争）。
+1. 在当前 DSH profile 的补丁配置中**禁用宿主内置 compactor**（避免双写竞争）：
+
+   ```yaml
+   - id: compaction-basic
+     disabled: true
+   ```
+
+   如果 profile 用的是带压缩器的预设（`preset-standard` / `preset-ptc` 之类），压缩器嵌在预设内部，要按预设那一层的条目单独禁用——用 `ctx_recall({ status: true })` 看不出这一层，得看 profile 的 `cordis.patch.yml` 里实际挂载了哪些条目。
+
 2. 打开 DSH → **插件 → `dsh-ctx-vm`**，在页面内的配置表单中勾选 **`fold.apply`（启用折页）** 并点击保存——保存后立即热生效，无需重启。
+
+**怎么确认折页真的在跑**：开一个长会话，看 `ctx_recall({ status: true })` 里的 `folds applied` 是否会增长。它只增长 `declined` 不增长 `applied`，通常意味着门控在算账但判定不划算（见 `fold declined` 那行里的 `net`），而不是配置没生效。
 
 ### 4. 安装后你会看到什么
 
