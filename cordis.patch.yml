@@ -1,0 +1,18 @@
+# dsh-ctx-vm bundle patch.
+#
+# One host-plane row. The plugin is inert until `enabled` is true, every seam it
+# touches fails open, and `fold.apply` is the only switch that lets it write to
+# the session log.
+#
+# `fold.apply` ships false on purpose: the DSH standard preset already carries
+# its own compaction, and two writers on the same surface would fight. Turn it on
+# from the plugin page (Plugins -> dsh-ctx-vm) once host compaction is off.
+- insert:
+    - id: ctx-vm
+      name: 'dsh-ctx-vm'
+      config:
+        enabled: true
+        fold:
+          apply: false
+        cadoc:
+          minBatchTokens: 20000

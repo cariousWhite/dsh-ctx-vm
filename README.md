@@ -1,1 +1,257 @@
 # dsh-ctx-vm
+
+面向 [DeepSeek Harness](https://harness.deepseek.com)（DSH）的虚拟上下文内存插件。
+
+## 装上之后，长会话直接获得三项收益：
+
+1. **把上下文压在注意力甜区**：活跃上下文默认控制在**窗口 45% 与 14 万 token** 的较小值以内（可调），避免长会话一路滑进长上下文退化区。
+2. **压掉的东西随时能查回来**：工具输出外置与历史折页**全部无损可逆**——原文逐字节归档在本地，索引、句柄与状态底账一并保留，需要细节时用 `ctx_recall` 精确取回。模型在压缩后忘掉的东西不是消失了，而是换成了可检索的地址。
+3. **压缩收益严格高于不压与无脑压**：按模型真实的 Prompt Cache 读写价差做经济核算，**只有未来节省超过前缀失效成本才执行折页**——既不放任上下文膨胀，也杜绝频繁压缩打断缓存反而更贵。
+
+---
+
+## 为什么需要它
+
+超长编码会话往往同时在三个方向失控，而传统的“满窗口后整段摘要压缩”会带来新的副作用：
+
+1. **工具输出快速淹没上下文**：一次构建日志、测试输出或大文件读取动辄几十 KB，反复读取同一文件还会成倍叠加。
+2. **宿主压缩有损且不可逆**：原文被摘要覆盖后，精确报错行、路径、符号名和早期决策约束往往永久丢失。
+3. **盲目压缩打断缓存前缀**：像 DeepSeek 这样缓存读与全价输入存在 **50:1** 价差的模型，为了省下少量旧消息而频繁改写上下文中间段，会让后方长后缀全部失效重写，反而更贵。
+
+`dsh-ctx-vm` 在不修改 DSH 内核的前提下，将上下文视作“带冷热分层与可逆换页的虚拟内存”来治理：大输出在诞生点外置为紧凑卡片，旧轮次按缓存经济学择机折页，**任何原文永远保留在本地磁盘，可随时用 `ctx_recall` 精确取回**。
+
+---
+
+## 工作原理
+
+### 1. 四区投影（Prefix-Stable 4-Zone Projection）
+
+每次请求前，插件将当前可见会话 surface 划分为四个连续区域，确保前部前缀长期字节稳定、命中 Prompt Cache：
+
+```text
+Zone 0  系统提示 + 静态协议注记（ctx-vm:protocol）      永不变化，静态哈希锚定
+Zone 1  冻结折页账本（T1/T2 checkpoints）               仅追加，字节确定
+Zone 2  近期原始交互 + 对象卡片                         可控热区，折页候选区
+Zone 3  受保护尾区（最近 N 轮 ∪ 保底 token）            永不折页，保住当前工作集
+```
+
+- 折页边界严格对齐**原子工具调用组**（`assistant(tool-calls)` 与后续 `tool/result`），绝不劈开配对消息导致供应商接口报错。
+- 尾区保底 token（`zone.retainTokens`）与账本巩固阈值（`fold.consolidateTokens`）会自动按当前抗腐烂红线按比例封顶，避免在 128k 等中等窗口下挤占全部空间导致折页死锁。
+
+### 2. 入口防线：对象外置与重复读去重
+
+插件以普通优先级监听 `tools/post-execute`（位于 `dsh-spill-policy` 内层，能看到未经截断的原始结果）：
+
+- **诞生点外置（Objectify）**：超过字节/行数阈值的大工具输出（首次 `read` 享有 `exemptReadMaxBytes` 豁免），原文按 SHA-256 原子落盘为侧车文件 `objects/<ab>/<sha>.bin`，并在会话中替换为紧凑的**对象卡片**（含首尾行、错误帧、JSON 结构摘要与 `obj:<16位哈希>` 句柄）。只有卡片体积明显小于原文（< 50%）时才替换。
+- **重复读去重（Dedupe）**：记录每个会话读过的文件路径、内容哈希、日志位置与外置句柄。
+  - 文件未修改且仍在活跃窗口、未被折页移出：内联读过的文件折叠为一行 `unchanged` 墓碑；此前已外置的文件直接提示归档句柄与 `ctx_recall` 调用方式，避免误导模型“原文在上文”。
+  - 文件已修改：保留完整新内容并附带变更提示（超大时仍可外置为卡片）。
+  - 局部读取（带 `offset`/`limit`）、失败调用、PTC 内部调用与插件自身工具均原样放行。
+
+### 3. 两级折页（T1 / T2）与 Zone 1 巩固
+
+当 Zone 2 满足折页条件时，插件先将覆盖范围内的每条原始事件无损归档（`assistant/message` 归档时自动剥离冗余逐 token `stream` 帧，并以稳定键序多行 JSON 落盘），再通过 DSH 标准的 `surfaceOp: replace` 提交单个 checkpoint：
+
+- **两级模式**：
+  - **轻量索引（`index`）**：折页条目估算低于 `fold.maxIndexTokens` 时，直接输出逐条索引（每条含 `seq`、摘要标签与 `obj:` 句柄）。
+  - **聚合摘要（`aggregate`）**：条目较多时，完整逐条索引写入 T1 冻结块（`blk_<16位哈希>`），会话中仅放紧凑目录或侧链摘要 + `blk_` 检索尾注。
+- **T1 → T2 递归血缘**：每个冻结块在 `block_members` 表中记录其覆盖的所有 `seq`、对象哈希与子块 ID，支持相邻 T1 块合并为 T2，并可递归展开回全部原始事件。
+- **Zone 1 巩固（Consolidation）**：当 Zone 1 历史 checkpoint 总 token 超过 `fold.consolidateTokens`（按红线 15% 封顶）时，下一次折页会顺带吸收旧 checkpoint，将其折叠为单行指针（旧块标记为 `merged_into`，血缘仍完整可查）。
+
+### 4. CADOC 缓存经济学门控与溢出兜底
+
+普通空闲维护窗口（`agent/status = idle`）下，插件用 **CADOC** 公式判断本次折页是否划算：
+
+```text
+净收益：T_rem · Δ_saved · α > L_suffix · (1 - α) + C_fold
+```
+
+- `α = cachePriceRatio`（缓存读 / 新输入价格比，DeepSeek 约 `0.02`，10:1 供应商可设 `0.10`）；
+- `Δ_saved` 为每轮节省 token，低于 `cadoc.minBatchTokens` 不触发小额折页；
+- `L_suffix` 为折页点之后被迫重写缓存的后缀长度，`T_rem = residualTurns` 为预期剩余轮数。
+- **抗注意力腐烂硬红线**：当活跃上下文超过 `min(contextWindow · contextWindowRatio, absoluteRotCap)` 且折页确实能恢复净空间时，强制触发折页。
+- **窗口溢出应急兜底**：若请求触发 `CONTEXT_WINDOW_EXCEEDED`，监听 `agent/request-error` 以确定性路径按梯级收紧保护尾区（默认 → `tailTurns=1` → `tailTurns=0` 且至少保留最后 1 个完整原子组），折页后交由循环自动重试。
+
+### 5. 侧链语义摘要（Sidecar Summary）
+
+对 `aggregate` 级别的大折页，若宿主提供了 `llm` 服务且满足成本预算（预估侧链成本 ≤ 未来缓存节省毛收益的 25%），插件会复用当前会话的 provider/model 发起独立侧链请求，生成六段式结构化摘要：
+
+- 首段置顶 `## Standing State`（记录长期子代理、环境约定等跨轮持久状态），并无条件附加确定性自动提取底账，避免折页后遗忘长期协作状态；
+- 若侧链不可用、超时、返回空内容、超预算，或 `fold.summaryMaxTokens` 设为 `0`，**静默无缝退回确定性逐轮目录**（有 2000 token 上限防膨胀）。
+
+### 6. 精确取回与状态观测（`ctx_recall`）
+
+插件注册内置工具 `ctx_recall`，支持三种模式：
+
+- **按句柄分页读取原文**：`ctx_recall({ id: "obj:<hash>", offset: 1, limit: 120 })` 或 `ctx_recall({ id: "blk_<id>" })`，兼容 `object:` / `block:` 前缀；单页硬上限 **16 KB**，严格按实际输出行数报告 `lines`，分页续读不漏行、不灌爆上下文。
+- **会话内代码感知全文检索**：`ctx_recall({ query: "MAX_BACKOFF_MS" })` 基于 SQLite FTS5，自动拆分驼峰与下划线（如 `BACKOFF` 可搜中 `MAX_BACKOFF_MS`，`Messages` 可搜中 `deriveMessages`）。
+- **实时状态诊断**：`ctx_recall({ status: true })` 输出当前四区 token/节点分布、折页与外置计数、生效中的热配置值、侧链可用性与降级原因。
+
+---
+
+## 为什么值得信任
+
+| 安全属性 | 实现方式 |
+| --- | --- |
+| **无损可逆** | 所有外置输出与被折页原文按 SHA-256 原子落盘（`tmp + rename`）至内容寻址侧车文件，不依赖 SQLite 存放正文；任何 `obj:` / `blk_` 句柄均可逐字节还原。 |
+| **不破坏宿主日志** | 绝不改写历史事件、绝不发送自定义事件类型；开启折页后仅通过 DSH 标准 `user/message` + `surfaceOp: replace` 追加替换节点，完整通过宿主严格重放校验。 |
+| **写日志单开关控制** | `fold.apply` 是唯一允许向会话日志写入替换节点的开关，默认 `false`；关闭时归档、外置、去重、检索仍可独立运行。 |
+| **全链路 Fail-Open** | 入口防线、会话监听、折页执行、溢出兜底全部包裹在 `try/catch` 内，任何内部异常均原样放行原始结果；宿主 `inject` 为空，绝不阻塞会话启动。 |
+| **会话检索隔离** | 内容寻址字节全局去重（保证 `subagent_fork` 子会话凭精确 16 位句柄可读父会话归档），但 FTS5 全文搜索与读账本严格按 `session_id` 隔离，句柄前缀强制 12–64 位十六进制校验。 |
+| **零原生编译依赖** | 直接使用 Node.js 内置 `node:sqlite` + FTS5，跨平台开箱即用。 |
+
+---
+
+## 安装与启用
+
+### 环境要求
+
+- Node.js `>= 22`（需支持内置 `node:sqlite` 与 FTS5）
+- DeepSeek Harness `0.2.2` 及以上版本
+
+### 1. 一条命令安装（推荐）
+
+DSH 的插件安装框接受 git 简写。打开 **插件 → 添加插件**，输入：
+
+```text
+dsh-ctx-vm
+```
+
+### 2. 本地安装（开发用）
+
+```sh
+npm install   # prepare 会自动构建 lib/
+npm test      # 可选：157 条测试
+```
+
+然后任选一种方式：
+
+- **方式 A（本地目录）**：打开 DSH → **插件（Plugins） → 添加插件（Add plugin）**，选择或粘贴本仓库根目录的**绝对路径**。
+  > 目录里必须有 `lib/`——上面的 `npm install` 已经通过 `prepare` 构建好了；直接加一个没构建的目录会加载失败。
+- **方式 B（放入 profile）**：将构建后的包放入目标 profile 的 `node_modules/dsh-ctx-vm`，通过本包的 `cordis.patch.yml` 向宿主平面插入一行配置：
+
+```yaml
+- insert:
+    - id: ctx-vm
+      name: 'dsh-ctx-vm'
+      config:
+        enabled: true
+        fold:
+          apply: false
+        cadoc:
+          minBatchTokens: 20000
+```
+
+安装后在插件列表中确认这一行的状态为 `applied`，再进入任意新会话即可。
+
+### 3. 开启自动折页（重要）
+
+本插件默认以 **`fold.apply: false`** 启动。原因是 DSH 标准预设自带宿主 compactor，**两个写入者同时改写同一会话 surface 会产生竞争**。
+
+开启完整折页功能的步骤：
+
+1. 在当前 DSH profile 的补丁配置中**禁用宿主内置 compactor**（避免双写竞争）。
+2. 打开 DSH → **插件 → `dsh-ctx-vm`**，在页面内的配置表单中勾选 **`fold.apply`（启用折页）** 并点击保存——保存后立即热生效，无需重启。
+
+### 4. 安装后你会看到什么
+
+装好之后新建一个会话，不改任何配置，就能观察到这几件事：
+
+| 现象 | 在哪看到 | 发生了什么 |
+| --- | --- | --- |
+| 系统提示多一段静态说明 | 会话的系统提示 | Zone 0 注入 `ctx-vm:protocol`，告诉模型「被折页的内容可以检索回来」 |
+| 大的工具输出变成一张卡片 | 某条 `tool/result` | 超过 `minBytes`/`minLines` 的输出被归档到磁盘，原位置换成含首尾行、错误帧与 `obj:<哈希>` 句柄的卡片 |
+| 「不变」的一行提示 | 第二次 `read` 同一个文件 | 文件没改过就不再重复打印全文，只回一行 `unchanged`（已外置的文件会直接给出归档句柄） |
+| 能全文搜索历史 | 让模型调 `ctx_recall({ query: "..." })` | 归档内容进了本地 FTS5 索引，驼峰与下划线会被拆开检索 |
+| 插件页多了一个配置表单 | 插件 → `dsh-ctx-vm` | 16 个热生效字段，改完保存立即生效 |
+| **不会发生的事** | —— | 默认 `fold.apply: false`：不改写任何会话日志，宿主行为与不装时完全一致 |
+
+前四件事只做两件事——**省上下文**和**不丢原文**——并不改变模型的工作方式。真正压缩上下文（折页）要你完成上面第 3 步、手动打开之后才会发生。
+
+---
+
+## 配置说明
+
+### 插件内配置页（热生效项）
+
+在 DSH 中打开 **插件 → `dsh-ctx-vm`**，页面在描述与行列表之间直接渲染配置表单（由 `client.js` 注册至 `plugins.bundle.config`，写入设置命名空间 `ctx-vm` 并持久化到当前 profile 的补丁文件）。
+
+下表列出全部 **16 个 `.volatile()` 热生效字段**，保存后立即对运行中的会话生效，无需重启：
+
+| 分组 | 配置键 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `fold` | `fold.apply` | `boolean` | `false` | 启用自动折页与窗口溢出兜底（唯一会写会话日志的开关） |
+| `fold` | `fold.summaryMaxTokens` | `number` | `2000` | 侧链语义摘要输出预算；设为 `0` 关闭侧链，仅用确定性目录 |
+| `fold` | `fold.consolidateTokens` | `number` | `24000` | Zone 1 账本超过此 token 后，下次折页顺带巩固旧 checkpoint |
+| `zone` | `zone.tailTurns` | `number` | `2` | 尾区（Zone 3）最少保护的最近轮数 |
+| `zone` | `zone.retainTokens` | `number` | `32000` | 尾区保底 token 下限（与 `tailTurns` 取并集，按红线自动封顶） |
+| `cadoc` | `cadoc.minBatchTokens` | `number` | `20000` | 经济折页最小单次节省批量，防止小额高频折页 |
+| `cadoc` | `cadoc.absoluteRotCap` | `number` | `140000` | 抗上下文腐烂绝对上限（token），超线且能恢复净空间时强制折页 |
+| `cadoc` | `cadoc.contextWindowRatio` | `number` | `0.45` | 抗腐烂红线占模型窗口比例（范围 `0.05–1`，与绝对上限取较小值） |
+| `cadoc` | `cadoc.residualTurns` | `number` | `12` | 预期剩余轮数，决定缓存节省收益的摊销周期 |
+| `cadoc` | `cadoc.cachePriceRatio` | `number` | `0.02` | 缓存读 / 全价输入比 `α`（DeepSeek 约 `0.02`，OpenAI/Anthropic 约 `0.10`） |
+| `objectify` | `objectify.enabled` | `boolean` | `true` | 是否在诞生点将大工具输出外置为对象卡片 |
+| `objectify` | `objectify.minBytes` | `number` | `4096` | 触发外置的最小字节数 |
+| `objectify` | `objectify.minLines` | `number` | `60` | 触发外置的最小行数 |
+| `objectify` | `objectify.exemptReadMaxBytes` | `number` | `8192` | 首次 `read` 保持原文内联的字节上限 |
+| `dedupe` | `dedupe.enabled` | `boolean` | `true` | 是否拦截未修改文件的重复读取 |
+| `logging` | `logging` | `enum` | `error` | 日志级别：`silent` \| `error` \| `info` \| `debug` |
+
+> 在表单中清空数字框并保存，会发送 `unset` 操作将其恢复为 schema 默认值。
+
+### 普通配置项（修改后需重启 DSH）
+
+以下字段未标 `.volatile()`，可在 profile 配置中覆盖，变更后需重启生效：
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 插件总开关；设为 `false` 时不挂载任何钩子 |
+| `dbDir` | `""` | 归档目录覆盖路径；为空时默认使用 `<DSH_HOME>/dsh-ctx-vm` |
+| `zone.protocolNote` | `true` | 是否向系统提示（Zone 0）注入 `ctx-vm:protocol` 静态协议说明 |
+| `cadoc.enabled` | `true` | 是否启用 CADOC 缓存经济学门控；设为 `false` 时跳过经济拒绝（仍保留结构安全校验） |
+| `cadoc.cacheWriteRatio` | `1` | 缓存写 / 全价输入价格比（如 DeepSeek 为 `1`，Anthropic 5m 缓存可设 `1.25`） |
+| `dedupe.activeWindowEvents` | `600` | 重复读判定仍在活跃上下文内的最大事件距离 |
+| `fold.maxIndexTokens` | `1200` | 超过此 token 数时从 `index` 模式切换为 `aggregate` 模式 |
+| `fold.minMessages` | `3` | 常规折页最少覆盖的节点数（溢出应急兜底自动放宽至 `1`） |
+| `objectify.headLines` / `tailLines` / `errorFrames` | `8` / `6` / `3` | 对象卡片内联展示的头部行数、尾部行数与错误帧上限 |
+| `mcpGateway.enabled` | `false` | 预留配置项，当前版本尚未接线 |
+
+---
+
+## 观测、测试与文档
+
+### 运行期排障
+
+- 在会话中调用 `ctx_recall({ status: true })` 可即时查看当前四区体积、折页次数、侧链降级原因与热配置快照。
+- 启动信息与门控拒绝原因会写入归档目录下的 `diag.log`（超过 2 MB 自动轮转为 `diag.log.1`）；将 `logging` 切至 `debug` 后还会记录系统提示装配与设置命名空间诊断。
+
+### 测试套件
+
+```sh
+npm test
+```
+
+当前包含 **157 条自动化测试**，覆盖前缀字节稳定性、CAS 侧车原子落盘与旧库迁移、T1→T2 递归血缘展开、`subagent_fork` 句柄跨会话解析与 FTS5 会话隔离、多行/单行 16 KB 分页边界、中英文一致 token 估算、重复读外置句柄提示、CADOC 门控与抗腐烂红线、真实 `Session.create()` 折页与严格重放、侧链流超时回退以及溢出梯级兜底。
+
+### 延伸文档
+
+- [docs/USAGE.md](docs/USAGE.md)：完整使用手册、`ctx_recall` 用法与故障排查
+- [docs/05-M3-FOLD.md](docs/05-M3-FOLD.md)：折页架构、CADOC 模型、侧链摘要与诊断机制
+- [docs/00-ENVIRONMENT.md](docs/00-ENVIRONMENT.md)：阶段 0 环境核验
+- [docs/04-M2-ACCEPTANCE.md](docs/04-M2-ACCEPTANCE.md)：M2 验收记录
+
+---
+
+## 已知限制
+
+- **桌面版无终端输出**：DSH 桌面版不提供标准输出终端，`console` 日志不会自动落盘；运行期排查请以归档目录下的 `diag.log` 及 `ctx_recall({ status: true })` 为准。
+- **Token 计数为确定性估算**：两次模型响应之间使用基于字符类别的确定性估算（ASCII 约 4 字符/token，非 ASCII 约 1 字符/token），实际计费与窗口用量以供应商返回的 `usage` 为锚点，存在一定偏差。
+- **宿主 Compactor 需手动关闭**：当前版本不自动接管或停用宿主预设中的内置 compactor；开启 `fold.apply: true` 前需在 profile 中手动禁用宿主 compactor，避免双写冲突。
+- **侧链摘要依赖宿主 LLM 服务**：若当前 profile 未提供 `llm` 服务、缺少 `provider`/`model` 上下文，或侧链成本超出经济预算，将自动回退为确定性逐轮目录。
+- **预留项未接线**：`mcpGateway.enabled` 为后续规划预留字段，当前无实现。
+
+---
+
+## License
+
+[Apache 2.0](LICENSE)

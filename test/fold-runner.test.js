@@ -1,0 +1,281 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Config } from '../lib/config.js'
+import { StoreRegistry } from '../lib/core/store.js'
+import { Logger } from '../lib/log.js'
+import { TrackerRegistry } from '../lib/state.js'
+import { archiveEvent, foldOnce, foldOnceAsync } from '../lib/seams/fold-runner.js'
+
+const log = new Logger('silent')
+
+const append = (seq, type, data) => ({ type, seq, time: 0, data, surfaceOp: 'append' })
+const system = (seq, text) =>
+  append(seq, 'system/message', { turn: 0, step: 0, message: { role: 'system', content: [{ type: 'text', text }], source: { kind: 'system-prompt' } } })
+const user = (seq, text) => append(seq, 'user/message', { id: `m${seq}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
+const assistant = (seq, turn, blocks) => append(seq, 'assistant/message', { turn, step: 1, message: { role: 'assistant', content: blocks }, stream: [] })
+const toolResult = (seq, turn, callId, text) =>
+  append(seq, 'tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: [{ type: 'text', text }] } })
+
+/** Session stub that folds appends exactly like the real store. */
+function fakeSession(events) {
+  const all = [...events]
+  return {
+    all,
+    id: 's1',
+    surface: {
+      get nodes() {
+        return all.map((event) => event.seq)
+      },
+      get contentGeneration() {
+        return all.filter((event) => typeof event.surfaceOp === 'object').length
+      },
+    },
+    eventAt: (seq) => all.find((event) => event.seq === seq),
+    requestHeader: () => ({ tools: [{ name: 'read' }] }),
+    append(type, data, meta) {
+      const seq = all.length
+      const event = { type, seq, time: 0, data, ...meta }
+      all.push(event)
+      return event
+    },
+  }
+}
+
+function harness(events, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ctxvm-runner-'))
+  const registry = new StoreRegistry(dir)
+  const config = Config({ dbDir: dir, fold: { apply: true }, zone: { tailTurns: 2, retainTokens: 0 }, ...overrides })
+  const trackers = new TrackerRegistry()
+  const deps = { config, registry, trackers, log }
+  return {
+    deps,
+    registry,
+    trackers,
+    session: fakeSession(events),
+    cleanup: () => {
+      registry.closeAll()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    },
+  }
+}
+
+function withRouting(session) {
+  return {
+    id: session.id,
+    surface: session.surface,
+    eventAt: (seq) => session.eventAt(seq),
+    append: (...args) => session.append(...args),
+    requestContext: () => ({ provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 }),
+  }
+}
+
+function bigScenario(big = true) {
+  const payload = big ? 'line of output\n'.repeat(400) : 'ok\n'
+  return [
+    system(0, 'sys'),
+    user(1, 'q1'),
+    assistant(2, 1, [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"command":"build"}' }]),
+    toolResult(3, 1, 'c1', payload),
+    assistant(4, 1, [{ type: 'text', text: 'done' }]),
+    user(5, 'q2'),
+    assistant(6, 2, [{ type: 'text', text: 'a2' }]),
+    user(7, 'q3'),
+    assistant(8, 3, [{ type: 'text', text: 'a3' }]),
+    user(9, 'the live question'),
+  ]
+}
+
+test('a small batch is declined by the economy gate instead of being folded every turn', () => {
+  const h = harness(bigScenario(false))
+  try {
+    h.trackers.get('s1').observe(0, 'assistant/message', 'x', { inputTokens: 10, cacheReadTokens: 90, outputTokens: 5 }, 128_000)
+    const plan = foldOnce(h.deps, h.session)
+    assert.equal(plan, undefined, 'a few short messages cannot pay for an index')
+    assert.equal(h.session.all.length, bigScenario(false).length, 'nothing was appended')
+    const stats = h.registry.get('s1').stats()
+    assert.ok((stats['folds_declined'] ?? 0) + (stats['folds_skipped_invalid'] ?? 0) >= 1)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a large batch is folded, frozen as a T1 block and cited by its checkpoint', () => {
+  // The production default hoards 20k-token batches (DeepSeek 50:1); this test
+  // lowers the floor so a 1.6k-token result is enough to exercise the path.
+  const h = harness(bigScenario(), { cadoc: { minBatchTokens: 1_000 } })
+  try {
+    h.trackers.get('s1').observe(0, 'assistant/message', 'x', { inputTokens: 100, cacheReadTokens: 900, outputTokens: 50 }, 128_000)
+    const plan = foldOnce(h.deps, h.session)
+    assert.ok(plan !== undefined, 'a 8 KB tool result must be worth folding')
+
+    const store = h.registry.get('s1')
+    assert.equal(store.countObjects(), plan.nodeCount, 'every folded event is archived')
+
+    const blocks = store.listBlocks(1)
+    assert.equal(blocks.length, 1, 'the fold is frozen as a T1 block')
+    const block = blocks[0]
+    assert.equal(block.startSeq, plan.startSeq)
+    assert.deepEqual(store.expandBlock(block.id).seqs, plan.shadowedSeqs)
+
+    const checkpoint = h.session.all[h.session.all.length - 1]
+    assert.equal(checkpoint.type, 'user/message')
+    assert.equal(checkpoint.data.source.kind, 'ctxvm-checkpoint')
+    assert.equal(checkpoint.data.source.blockId, block.id, 'the checkpoint names its block')
+    assert.deepEqual(checkpoint.sourceEventSeqs, plan.shadowedSeqs)
+    assert.equal(checkpoint.surfaceOp.op, 'replace')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('archiving is lossless: tool-call arguments survive even when the message has text', () => {
+  const h = harness([system(0, 'sys')])
+  try {
+    const store = h.registry.get('s1')
+    const payload = 'x'.repeat(4_000)
+    const event = assistant(1, 1, [
+      { type: 'text', text: 'writing the file now' },
+      { type: 'tool-call', id: 'c1', name: 'write', arguments: JSON.stringify({ path: 'a.ts', content: payload }) },
+      { type: 'reasoning', text: 'because the user asked' },
+    ])
+    const handle = archiveEvent(store, event)
+    const body = store.getObjectBodyByPrefix(handle.slice(4)).body.toString('utf8')
+    assert.ok(body.includes(payload), 'the 4 KB argument must be archived')
+    assert.ok(body.includes('because the user asked'), 'reasoning must be archived')
+    assert.ok(body.includes('writing the file now'))
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('an existing object card is reused instead of being nested again', () => {
+  const h = harness([system(0, 'sys')])
+  try {
+    const store = h.registry.get('s1')
+    const original = store.putObject({ kind: 'tool:bash', media: 'text/plain', body: Buffer.from('real output'), text: 'real output' })
+    const card = `[ctx-vm] archived bash — 11 bytes / 1 lines, handle obj:${original.hash.slice(0, 16)}\nhead:\n  1 | real output`
+    const handle = archiveEvent(store, toolResult(1, 1, 'c1', card))
+    assert.equal(handle, `obj:${original.hash.slice(0, 16)}`, 'the card handle is reused')
+    assert.equal(store.countObjects(), 1, 'no nested object was created')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a heavy fold uses the llm summary when it is affordable', async () => {
+  // The cost estimate now charges the real summary budget (2000 × 3) instead of
+  // a hard-coded 600 × 3, so "affordable" needs a longer expected remaining run.
+  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 5000 } })
+  const llm = {
+    async *stream() {
+      yield { type: 'text-delta', text: '## Constraints & Rejections\n- none\n## Decisions\n- keep the deterministic directory\n## Files & Symbols\n- src/core/fold.ts\n## Errors & Fixes\n- none\n## Open Work\n- wire merge' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  try {
+    const session = h.session
+    session.requestContext = () => ({ provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 })
+    const plan = await foldOnceAsync({ ...h.deps, llm }, session)
+    assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
+    assert.equal(plan.summarised, true)
+    assert.match(plan.text, /## Constraints & Rejections/)
+    assert.match(plan.text, /ctx_recall\(\{ id: "blk_[0-9a-f]{16}" \}\)/)
+    const stats = h.registry.get('s1').stats()
+    assert.equal(stats['folds_summarised'], 1)
+    assert.ok((stats['fold_sidecar_tokens_est'] ?? 0) > 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a failed summary falls back to the deterministic directory', async () => {
+  // 600 keeps the sidecar affordable under the (now honest) cost estimate:
+  // `summaryMaxTokens * 3` replaced the old hard-coded `min(x, 600) * 3`.
+  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2, summaryMaxTokens: 600 }, cadoc: { minBatchTokens: 100, residualTurns: 400 } })
+  const llm = {
+    async *stream() {
+      yield { type: 'finish', reason: { kind: 'error' } }
+    },
+  }
+  try {
+    const session = h.session
+    session.requestContext = () => ({ provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 })
+    const plan = await foldOnceAsync({ ...h.deps, llm }, session)
+    assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
+    assert.equal(plan.summarised, false)
+    assert.match(plan.text, /- t\d+:/)
+    assert.equal(h.registry.get('s1').stats()['folds_summary_fallback'], 1)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a long observed history alone never trips the anti-rot ceiling', () => {
+  // Regression: `sampleTokens` counts every event ever seen and never shrinks.
+  // Adding it to the last prompt length used to cross the ceiling at half the
+  // real size and force a fold on every idle — the exact self-lock that destroys
+  // the prompt cache. Here the range is worth ~500 tokens, far below the 20k
+  // batch floor, so only the stale ceiling could have forced it.
+  const payload = 'x'.repeat(2_000)
+  const scenarios = bigScenario(true)
+  scenarios[3] = toolResult(3, 1, 'c1', payload)
+  const h = harness(scenarios)
+  try {
+    const tracker = h.trackers.get('s1')
+    for (let index = 0; index < 400; index++) tracker.observe(1_000 + index, 'user/message', 'x'.repeat(800))
+    tracker.observe(2_000, 'assistant/message', 'x', { inputTokens: 800, cacheReadTokens: 200, outputTokens: 10 }, 128_000)
+
+    const plan = foldOnce(h.deps, h.session)
+    const stats = h.registry.get('s1').stats()
+    assert.equal(plan, undefined, 'the stale sample total must not force a fold')
+    assert.equal(stats['folds_applied'] ?? 0, 0)
+    assert.ok((stats['folds_declined'] ?? 0) >= 1, 'it is declined on economics, not pushed by the ceiling')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a message that merely mentions an object handle is archived in full', () => {
+  const h = harness([system(0, 'sys')])
+  try {
+    const store = h.registry.get('s1')
+    const original = store.putObject({ kind: 'tool:bash', media: 'text/plain', body: Buffer.from('payload'), text: 'payload' })
+    const handle = `obj:${original.hash.slice(0, 16)}`
+
+    const archived = archiveEvent(store, user(1, `what is inside ${handle} exactly?`))
+    assert.notEqual(archived, handle, 'a mention is not the object itself')
+    const body = store.getObjectBodyByPrefix(archived.slice(4)).body.toString('utf8')
+    assert.ok(body.includes(handle), 'the whole message, including the mention, is preserved')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('an orphaned tool call in the tail does not disable folding', () => {
+  // The orphan sits in the protected tail; Zone 2 is still foldable and must not
+  // be blocked by it (this exact case disabled folding on a real 550k session).
+  const h = harness(
+    [
+      system(0, 'sys'),
+      user(1, 'q1'),
+      assistant(2, 1, [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }]),
+      user(3, 'q2'),
+      assistant(4, 2, [{ type: 'text', text: 'a2' }]),
+      user(5, 'q3'),
+      assistant(6, 3, [{ type: 'text', text: 'a3' }]),
+      user(7, 'live'),
+    ],
+    { fold: { apply: true, minMessages: 2 } },
+  )
+  try {
+    // The tool result never arrived, so the surface reports an open call.
+    foldOnce(h.deps, h.session)
+    const stats = h.registry.get('s1').stats()
+    assert.equal(stats['folds_skipped_open_call'] ?? 0, 0, 'the global veto is gone; only the atomic-group check remains')
+  } finally {
+    h.cleanup()
+  }
+})

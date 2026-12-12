@@ -1,0 +1,233 @@
+/**
+ * `ctx_recall` —the read side of the archive.
+ *
+ * Paged on purpose: the tool must be able to hand back a 200 KB build log
+ * without ever putting 200 KB back into the live context in one call.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { shortHandle } from '../core/hash.ts'
+import type { StoreRegistry } from '../core/store.ts'
+import { projectSession } from '../core/project.ts'
+import type { Logger } from '../log.ts'
+
+/** Default page size, in lines. */
+const DEFAULT_LIMIT = 120
+/** Hard cap so one call cannot flood the context. */
+const MAX_LIMIT = 400
+
+/** Description shown to the model. */
+const DESCRIPTION = `Retrieve the exact original bytes of an archived tool output, or search every archived output and frozen block.
+Use id "obj:<hash>" (from an object card) to page the original text, or query keywords to find which archive matched.
+Paging uses 1-based offset and a line limit; the response reports the total line count and whether it was truncated.`
+
+export const PARAMETERS: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: [],
+  properties: {
+    id: { type: 'string', description: 'Handle from an object card: "obj:<hash>" or a block id "blk_<hash>".' },
+    query: { type: 'string', description: 'Keywords, a file path, a symbol or an error code to search the archive.' },
+    offset: { type: 'integer', description: '1-based first line of the page. Defaults to 1.' },
+    limit: { type: 'integer', description: `Lines per page. Defaults to ${DEFAULT_LIMIT}, maximum ${MAX_LIMIT}.` },
+    status: { type: 'boolean', description: 'Return the live zone breakdown and fold counters instead of a page.' },
+  },
+}
+
+const OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['kind', 'id', 'lines', 'totalLines', 'truncated', 'text'],
+  properties: {
+    kind: { type: 'string' },
+    id: { type: 'string' },
+    lines: { type: 'integer' },
+    totalLines: { type: 'integer' },
+    truncated: { type: 'boolean' },
+    text: { type: 'string' },
+  },
+}
+
+/** Normalized arguments. */
+export interface RecallArgs {
+  id?: string
+  query?: string
+  offset?: number
+  /** Return the live zone breakdown and fold counters instead of a page. */
+  status?: boolean
+  limit?: number
+}
+
+/** Result handed back to the model. */
+export interface RecallValue {
+  kind: string
+  id: string
+  lines: number
+  totalLines: number
+  truncated: boolean
+  text: string
+}
+
+/**
+ * Hard cap on one page. An archived event is single-line JSON, so a line-based
+ * `limit` cannot bound it: without this a recall of one folded message could
+ * push hundreds of kilobytes back into the context window.
+ */
+const MAX_PAGE_CHARS = 16 * 1024
+
+function page(text: string, offset: number, limit: number): { text: string; lines: number; totalLines: number; truncated: boolean } {
+  const all = text.split('\n')
+  if (all.length > 0 && all[all.length - 1] === '') all.pop()
+  const start = Math.max(0, offset - 1)
+  const slice = all.slice(start, start + limit)
+  // Accumulate whole lines so the reported count is the count actually emitted:
+  // a page that says "120 lines" while carrying 32 makes the next `offset: 121`
+  // silently skip 88 lines.
+  const kept: string[] = []
+  let used = 0
+  let singleLineCut = false
+  for (const line of slice) {
+    const cost = (kept.length === 0 ? 0 : 1) + line.length
+    if (used + cost > MAX_PAGE_CHARS) {
+      if (kept.length === 0) {
+        // One line larger than a whole page: return its head, never nothing.
+        kept.push(line.slice(0, MAX_PAGE_CHARS))
+        singleLineCut = true
+      }
+      break
+    }
+    kept.push(line)
+    used += cost
+  }
+  return {
+    text: kept.join('\n'),
+    lines: kept.length,
+    totalLines: all.length,
+    truncated: start + kept.length < all.length || singleLineCut,
+  }
+}
+
+/**
+ * Search prints handles this function must accept back. Object hits are indexed
+ * under the full hash, blocks under their `blk_` id, so the display form is
+ * chosen here and both spellings are tolerated on the way back in.
+ */
+function displayHandle(kind: string, id: string): string {
+  return kind === 'object' ? `obj:${shortHandle(id, 16)}` : id
+}
+
+/** Resolve one handle to its archived text. */
+export function resolveHandle(registry: StoreRegistry, sessionId: string, handle: string): { kind: string; id: string; text: string } | undefined {
+  const store = registry.get(sessionId)
+  // Older search output and a few hand-written notes use the long spellings.
+  const normalized = handle.startsWith('object:')
+    ? `obj:${handle.slice('object:'.length)}`
+    : handle.startsWith('block:')
+      ? handle.slice('block:'.length)
+      : handle
+  if (normalized.startsWith('obj:')) {
+    const prefix = normalized.slice(4)
+    const found = store.getObjectBodyByPrefix(prefix)
+    if (found === undefined) return undefined
+    return { kind: 'object', id: `obj:${shortHandle(found.hash, 16)}`, text: found.body.toString('utf8') }
+  }
+  const block = store.getBlock(normalized)
+  if (block === undefined) return undefined
+  return { kind: `block:tier${block.tier}`, id: block.id, text: block.text }
+}
+
+/** Execute one recall call against the archive. */
+export function recall(registry: StoreRegistry, sessionId: string, args: RecallArgs, sessionView?: unknown, zone?: { tailTurns: number; retainTokens: number }, getLlm?: () => unknown, configView?: () => Record<string, unknown>): RecallValue {
+  const limit = Math.min(Math.max(1, Math.floor(args.limit ?? DEFAULT_LIMIT)), MAX_LIMIT)
+  const offset = Math.max(1, Math.floor(args.offset ?? 1))
+  if (typeof args.id === 'string' && args.id.length > 0) {
+    const resolved = resolveHandle(registry, sessionId, args.id)
+    if (resolved === undefined) {
+      return {
+        kind: 'missing',
+        id: args.id,
+        lines: 0,
+        totalLines: 0,
+        truncated: false,
+        text: `No archived object or block matches "${args.id}". Use ctx_recall({ query: "<keywords>" }) to locate it.`,
+      }
+    }
+    const paged = page(resolved.text, offset, limit)
+    return { kind: resolved.kind, id: resolved.id, ...paged }
+  }
+  if (args.status === true) {
+    const store = registry.get(sessionId)
+    const stats = store.stats()
+    const requestContext = (sessionView as { requestContext?: () => Record<string, unknown> } | undefined)?.requestContext?.() ?? {}
+    const lines = [
+      `folds applied=${stats['folds_applied'] ?? 0} declined=${stats['folds_declined'] ?? 0} forced=${stats['folds_forced'] ?? 0} aggregate=${stats['folds_aggregate_mode'] ?? 0} summarised=${stats['folds_summarised'] ?? 0}`,
+      `saved tokens (est)=${Math.round(Number(stats['fold_saved_tokens_est'] ?? 0))} checkpoint tokens (est)=${Math.round(Number(stats['folded_tokens_est'] ?? 0))} sidecar tokens (est)=${Math.round(Number(stats['fold_sidecar_tokens_est'] ?? 0))}`,
+      `objects=${store.countObjects()}`,
+      // Echo the values the seams actually read. Without this a settings write
+      // that never reached the running plugin looks exactly like one that did.
+      ...(configView === undefined
+        ? []
+        : [`config ${Object.entries(configView()).map(([key, value]) => `${key}=${String(value)}`).join(' ')}`]),
+      // Surface why summaries degrade: the reason counter is the only place a
+      // provider rejection or an empty stream is recorded.
+      ...Object.entries(stats)
+        .filter(([key, value]) => key.startsWith('fold_sidecar_fail:') && Number(value) > 0)
+        .map(([key, value]) => `${key}=${value}`),
+      `sidecar llm=${getLlm?.() === undefined ? 'absent' : 'available'} provider=${String(requestContext['provider'] ?? '-')} model=${String(requestContext['model'] ?? '-')} window=${String(requestContext['contextWindow'] ?? '-')} maxOut=${String(requestContext['maxTokens'] ?? '-')}`,
+    ]
+    const session = sessionView as { surface?: { nodes?: readonly number[] }; eventAt?: (seq: number) => unknown } | undefined
+    if (session?.surface?.nodes !== undefined && typeof session.eventAt === 'function') {
+      const projection = projectSession(session as never, { tailTurns: zone?.tailTurns ?? 2, retainTokens: zone?.retainTokens ?? 0 })
+      const totals = new Map<number, { nodes: number; tokens: number }>()
+      for (const node of projection.snapshot.nodes) {
+        const bucket = totals.get(node.zone) ?? { nodes: 0, tokens: 0 }
+        bucket.nodes += 1
+        bucket.tokens += node.estTokens
+        totals.set(node.zone, bucket)
+      }
+      const zones = [0, 1, 2, 3]
+        .map((zone) => {
+          const bucket = totals.get(zone) ?? { nodes: 0, tokens: 0 }
+          return `zone${zone}=${bucket.tokens}tok/${bucket.nodes}nodes`
+        })
+        .join(' ')
+      lines.unshift(zones)
+    }
+    return { kind: 'status', id: '', lines: lines.length, totalLines: lines.length, truncated: false, text: lines.join('\n') }
+  }
+  if (typeof args.query === 'string' && args.query.length > 0) {
+    const hits = registry.get(sessionId).search(args.query, 5)
+    if (hits.length === 0) {
+      return { kind: 'search', id: '', lines: 0, totalLines: 0, truncated: false, text: `No archived entry matches "${args.query}".` }
+    }
+    const lines = hits.map((hit) => `${displayHandle(hit.refKind, hit.refId)}${hit.path.length > 0 ? ` (${hit.path})` : ''} —${hit.snippet.trim()}`)
+    return { kind: 'search', id: '', lines: lines.length, totalLines: hits.length, truncated: false, text: lines.join('\n') }
+  }
+  return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass either id or query.' }
+}
+
+/** Mount the tool; returns its disposer. */
+export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry; log: Logger; zone?: { tailTurns: number; retainTokens: number }; getLlm?: () => unknown; configView?: () => Record<string, unknown> }): () => void {
+  const tools = ctx.get('tools')
+  if (tools === undefined) {
+    deps.log.info('tools service unavailable; ctx_recall not registered')
+    return () => {}
+  }
+  return tools.register({
+    name: 'ctx_recall',
+    description: DESCRIPTION,
+    parameters: PARAMETERS,
+    output: {
+      schema: OUTPUT_SCHEMA,
+      render: (_args: unknown, value: unknown) => {
+        const result = value as RecallValue
+        const header = `${result.kind} ${result.id} —lines ${result.lines}/${result.totalLines}${result.truncated ? ' (truncated; page with offset)' : ''}`
+        return [{ type: 'text', text: `${header}\n${result.text}` }]
+      },
+    },
+    execute: async (args: unknown, exec: { agent?: { session?: { id: unknown } } }): Promise<RecallValue> => {
+      const session = exec.agent?.session
+      if (session === undefined) throw new Error('ctx_recall requires an owning agent session')
+      return recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView)
+    },
+  })
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context VM",
+    "description": "Lossless context memory for long sessions: archives oversized tool output behind handles, collapses repeat reads to one line, and folds old turns only when the prompt-cache economics say it pays."
+  }
+}

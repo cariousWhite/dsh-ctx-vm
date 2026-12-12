@@ -1,0 +1,16 @@
+node_modules/
+lib/
+ref/
+.cache/
+.writetest/
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+diag.log
+diag.log.*
+*.tmp
+.tmp-*

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Context VM">
+  <rect width="64" height="64" rx="14" fill="#1b2432" />
+  <g fill="none" stroke="#5fd0c5" stroke-width="3.2" stroke-linecap="round">
+    <path d="M16 19h32" />
+    <path d="M16 28h24" />
+    <path d="M16 37h16" />
+  </g>
+  <g fill="none" stroke="#f0b429" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M34 45l-8 6 8 6" />
+    <path d="M15 51h11" />
+  </g>
+</svg>
