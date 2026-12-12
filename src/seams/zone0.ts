@@ -28,7 +28,10 @@ quotes the head, the tail, error-like lines and a JSON shape, and names an
   archived output and frozen block.
 - A one-line "unchanged" note instead of a file means those bytes are already
   above in this conversation; it is not an error and needs no retry.
-- Frozen ledger blocks are immutable history. Never ask to expand them in place.`
+- Frozen ledger blocks are immutable history. Never ask to expand them in place —
+  quote from the archive with \`ctx_recall({ id })\` or search it with
+  \`ctx_recall({ query })\`.
+- A card's \`… N lines omitted …\` is real: those lines live only in the archive.`
 
 /** Hash used by the stability test and by `/ctx-vm`. */
 export function protocolHash(): string {

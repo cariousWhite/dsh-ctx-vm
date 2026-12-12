@@ -43,6 +43,32 @@ export const DEFAULT_CARD_OPTIONS: CardOptions = {
  */
 const ERROR_PATTERN = /(error|exception|fatal|traceback|panic|denied|failed|cannot|not found|✖|✗|abort)/i
 
+/**
+ * Tools whose text is prose the model asked for, not program output.
+ *
+ * A `read` of a README matches the error pattern on sentences like "cannot be
+ * used for" and buries the real content under two meaningless "error" lines, and
+ * its lines already carry their own `N: ` numbering, so prefixing a second number
+ * yields `4 | 1: # Title`. Prose gets neither treatment.
+ */
+function isProse(tool: string): boolean {
+  return tool === 'read'
+}
+
+/** Drop the `<path>`/`<type>`/`<content>` wrapper so head lines are real content. */
+function stripReadEnvelope(lines: string[]): string[] {
+  const start = lines.findIndex((line) => /^<content>\s*$/.test(line))
+  if (start < 0) return lines
+  let end = lines.length
+  for (let index = lines.length - 1; index > start; index--) {
+    if (/^<\/content>\s*$/.test(lines[index] ?? '')) {
+      end = index
+      break
+    }
+  }
+  return lines.slice(start + 1, end)
+}
+
 function clip(line: string, limit: number): string {
   const trimmed = line.replace(/\r$/, '')
   return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit - 1)}…`
@@ -95,20 +121,28 @@ function shapeLine(text: string): string | undefined {
  */
 export function renderObjectCard(input: CardInput, options: CardOptions = DEFAULT_CARD_OPTIONS): string {
   const handle = shortHandle(input.hash, 16)
-  const lines = splitLines(input.text)
-  const header = `[ctx-vm] archived ${input.tool}${input.argsLabel.length > 0 ? ` ${input.argsLabel}` : ''} — ${input.bytes} bytes / ${lines.length} lines, handle obj:${handle}`
+  const raw = splitLines(input.text)
+  const prose = isProse(input.tool)
+  const lines = prose ? stripReadEnvelope(raw) : raw
+  const header = `[ctx-vm] archived ${input.tool}${input.argsLabel.length > 0 ? ` ${input.argsLabel}` : ''} — ${input.bytes} bytes / ${raw.length} lines, handle obj:${handle}`
 
   const errorHits: Array<{ line: number; text: string }> = []
-  for (let index = 0; index < lines.length && errorHits.length < options.errorFrames; index++) {
+  // Prose is not program output: "cannot" and "not found" appear in ordinary
+  // English, and two meaningless hits cost more attention than they save.
+  for (let index = 0; prose ? false : index < lines.length && errorHits.length < options.errorFrames; index++) {
     const candidate = lines[index] ?? ''
     if (ERROR_PATTERN.test(candidate)) errorHits.push({ line: index + 1, text: clip(candidate.trim(), options.maxLineChars) })
   }
 
-  const shape = shapeLine(input.text)
+  const shape = prose ? undefined : shapeLine(input.text)
 
   const head = lines.slice(0, options.headLines)
   const tail = lines.length > options.headLines + options.tailLines ? lines.slice(-options.tailLines) : []
   const tailStart = lines.length - tail.length + 1
+  // `read` lines carry their own `N: ` numbering; prefixing another number turns
+  // `1: # Title` into `4 | 1: # Title` and invites a wrong file:line citation.
+  const render = (slice: string[], start: number): string[] =>
+    prose ? slice.map((line) => clip(line, options.maxLineChars)) : numbered(slice, start, options)
 
   const sections: string[] = [header]
   if (shape !== undefined) sections.push(`shape: ${shape}`)
@@ -118,11 +152,14 @@ export function renderObjectCard(input: CardInput, options: CardOptions = DEFAUL
   }
   if (head.length > 0) {
     sections.push('head:')
-    sections.push(...numbered(head, 1, options))
+    sections.push(...render(head, 1))
   }
   if (tail.length > 0) {
+    // Say what is missing. A card that silently drops the middle invites the
+    // model to believe it has read the whole output.
+    sections.push(`  … ${lines.length - head.length - tail.length} lines omitted …`)
     sections.push('tail:')
-    sections.push(...numbered(tail, tailStart, options))
+    sections.push(...render(tail, tailStart))
   }
   sections.push(`retrieve: ctx_recall({ id: "obj:${handle}" }) returns the exact original bytes; the full text is also searchable by keyword.`)
   return sections.join('\n')

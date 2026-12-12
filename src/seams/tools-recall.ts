@@ -152,7 +152,10 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
       }
     }
     const paged = page(resolved.text, offset, limit)
-    return { kind: resolved.kind, id: resolved.id, ...paged }
+    // Silently ignoring `query` used to look like pagination doing nothing.
+    const notice =
+      typeof args.query === 'string' && args.query.length > 0 ? '(query ignored — pass id or query, not both)\n' : ''
+    return { kind: resolved.kind, id: resolved.id, ...paged, text: `${notice}${paged.text}` }
   }
   if (args.status === true) {
     const store = registry.get(sessionId)
@@ -229,9 +232,14 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
     parameters: PARAMETERS,
     output: {
       schema: OUTPUT_SCHEMA,
-      render: (_args: unknown, value: unknown) => {
+      render: (args: unknown, value: unknown) => {
         const result = value as RecallValue
-        const header = `${result.kind} ${result.id} —lines ${result.lines}/${result.totalLines}${result.truncated ? ' (truncated; page with offset)' : ''}`
+        // Naming the page and the next offset turns a silent truncation into an
+        // instruction; the caller no longer has to do the arithmetic from `lines`.
+        const asked = (args as { offset?: unknown } | undefined)?.offset
+        const start = typeof asked === 'number' ? asked : 1
+        const next = start + result.lines
+        const header = `${result.kind} ${result.id} —lines ${result.lines}/${result.totalLines}${result.truncated ? ` (page ${start}-${next - 1}; next offset=${next})` : ''}`
         return [{ type: 'text', text: `${header}\n${result.text}` }]
       },
     },

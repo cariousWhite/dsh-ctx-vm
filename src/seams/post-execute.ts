@@ -156,12 +156,14 @@ export function applyObjectify(
   preamble?: string,
 ): string | undefined {
   const bytes = Buffer.byteLength(text, 'utf8')
-  const lines = countLines(text)
   const rules = config.objectify
   if (!rules.enabled) return undefined
   if (EXEMPT_TOOLS.has(tool)) return undefined
   if (tool === 'read' && bytes <= rules.exemptReadMaxBytes) return undefined
-  if (bytes < rules.minBytes && lines < rules.minLines) return undefined
+  // Size is the only trigger. A line count used to trigger on its own, which
+  // externalized output like 3.4KB of `git log --shortstat` (61 blank-padded
+  // lines): cheap to send, and a recall round trip costs more than it saves.
+  if (bytes < rules.minBytes) return undefined
 
   const object = store.putObject({ kind: `tool:${tool}`, media: 'text/plain', body: Buffer.from(text, 'utf8'), text })
   const card = renderObjectCard(
