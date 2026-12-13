@@ -36,6 +36,8 @@ window.__ModuleLoader__.load({
 
     /** The `configForms` service, captured in apply(). */
     let forms = null
+    /** Re-resolver installed by apply(); the service may arrive after it runs. */
+    let resolveFormsImpl = () => null
     /** Notified when the optional service arrives, is replaced, or goes away. */
     const listeners = new Set()
     const setForms = (value) => {
@@ -384,7 +386,12 @@ window.__ModuleLoader__.load({
     }
 
     function BundleConfig(props) {
-      const service = React.useSyncExternalStore(subscribeForms, () => forms)
+      // `apply()` runs before every optional service is guaranteed to exist, so
+      // the store resolves on first read and caches what it finds.
+      const service = React.useSyncExternalStore(subscribeForms, () => {
+        if (forms === null) forms = resolveFormsImpl()
+        return forms
+      })
       const candidate = props?.form !== undefined ? props.form : (() => {
         try {
           return service?.get?.(NS)
@@ -401,13 +408,23 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        // Optional dependency: Cordis only resolves a service on a context that
-        // injected it. The effect cleanup drops the reference when the service is
-        // replaced or disposed, so a stale instance cannot answer writes.
-        ctx.inject(['configForms'], (child) => {
-          child.effect(() => () => setForms(null))
-          setForms(child.configForms)
-        })
+        // The Client half runs on a *restricted* Cordis context. Its whole
+        // surface is `get`, `on`, `provide` and `effect` — there is no
+        // `ctx.inject`. Calling it threw on the first line of apply(), which
+        // silently killed every registration below: the module still appeared in
+        // the boot graph and in the bundle list, but neither the bundle-config
+        // page nor the composer dock ever existed. Resolve the optional service
+        // through `get` instead, and keep the value in the store the page reads.
+        const resolveForms = () => {
+          try {
+            return ctx.get('configForms') ?? null
+          } catch {
+            return null
+          }
+        }
+        setForms(resolveForms())
+        resolveFormsImpl = resolveForms
+        ctx.effect(() => () => setForms(null), 'ctx-vm: configForms')
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register({ name: 'plugins.bundle.config', key: PKG }, BundleConfig),
         )
