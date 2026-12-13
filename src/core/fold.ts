@@ -29,6 +29,8 @@ export interface FoldDraftEntry {
   role: 'user' | 'assistant' | 'tool' | 'developer' | 'other'
   /** User intent (first 80 chars) or assistant conclusion (last 120 chars). */
   excerpt: string
+  /** Tool-call arguments flattened to text: the only place a subagent name lives. */
+  detail: string
   files: string[]
   error: boolean
 }
@@ -51,6 +53,8 @@ export interface FoldDraft {
   absorbedLines: string[]
   /** Block ids of the absorbed checkpoints, for lineage. */
   absorbedBlockIds: string[]
+  /** Agents named by the absorbed checkpoints; their state must survive. */
+  carriedAgents: Set<string>
 }
 
 /** A materialised replacement, ready to commit. */
@@ -180,11 +184,12 @@ function clip(text: string, limit: number): string {
  * model *that* something worth recalling exists, which a count never does.
  */
 export function renderFoldAggregate(
-  entries: ReadonlyArray<{ turn: number; role: FoldDraftEntry['role']; excerpt: string; files: string[]; error: boolean }>,
+  entries: ReadonlyArray<{ turn: number; role: FoldDraftEntry['role']; excerpt: string; detail?: string; files: string[]; error: boolean }>,
   firstSeq: number,
   lastSeq: number,
   blockId: string,
   absorbedLines: readonly string[] = [],
+  carriedAgents?: Iterable<string>,
 ): string {
   interface Bucket { count: number; users: string[]; last?: string; files: Set<string>; errors: number }
   const turns = new Map<number, Bucket>()
@@ -226,7 +231,7 @@ export function renderFoldAggregate(
   // expensive one.
   const body = capLines(lines, MAX_AGGREGATE_LINES_TOKENS)
   const foot = [
-    standingStateLine(entries),
+    standingStateLine(entries, carriedAgents),
     landmarks.length > 0 ? `files touched across the folded range: ${landmarks.join(', ')}` : undefined,
     ...renderFoldFooter(blockId),
   ].filter((line) => line !== undefined)
@@ -277,7 +282,30 @@ const STANDING_STOPWORDS = new Set([
   'been', 'at', 'by', 'from', 'as', 'we', 'you', 'they', 'its',
 ])
 
-export function standingStateLine(entries: ReadonlyArray<{ excerpt: string }>): string | undefined {
+/**
+ * Flatten an event's tool-call arguments to text.
+ *
+ * A subagent name lives only in the arguments of the `subagent` call, and the
+ * text excerpt is cut to the last 120 characters of the assistant message, so
+ * scanning excerpts alone finds a name only by luck.
+ */
+function agentCallsOf(event: unknown): string {
+  let raw: string
+  try {
+    raw = JSON.stringify(event) ?? ''
+  } catch {
+    return ''
+  }
+  // Arguments may be a JSON *string*, which double-escapes every quote.
+  const flat = raw.replace(/\\"/g, '"')
+  const names: string[] = []
+  for (const match of flat.matchAll(/"agent"\s*:\s*"([\w.-]{2,32})"/g)) names.push(match[1] ?? '')
+  // Rendered in the form the scanner below understands, so one regex serves both
+  // prose excerpts and call arguments.
+  return names.filter((name) => name.length > 0).map((name) => `agent:"${name}"`).join(' ').slice(0, 200)
+}
+
+export function standingStateLine(entries: ReadonlyArray<{ excerpt: string; detail?: string }>, extra?: Iterable<string>): string | undefined {
   const agents = new Set<string>()
   const add = (raw: string | undefined): void => {
     const name = raw?.toLowerCase()
@@ -285,9 +313,13 @@ export function standingStateLine(entries: ReadonlyArray<{ excerpt: string }>): 
     agents.add(name)
   }
   for (const entry of entries) {
-    for (const match of entry.excerpt.matchAll(/subagent\s+([\w-]{2,32})/gi)) add(match[1])
-    for (const match of entry.excerpt.matchAll(/agent:?\s*"([\w-]{2,32})"/gi)) add(match[1])
+    const hay = entry.detail === undefined || entry.detail.length === 0 ? entry.excerpt : `${entry.excerpt}\n${entry.detail}`
+    for (const match of hay.matchAll(/subagent\s+([\w-]{2,32})/gi)) add(match[1])
+    // Matches both prose (`agent: "x"`) and the flattened form (`"agent":"x"`).
+    for (const match of hay.matchAll(/agent"?\s*:\s*"?([\w-]{2,32})/gi)) add(match[1])
   }
+  // A checkpoint being absorbed carries the only surviving copy of that state.
+  for (const name of extra ?? []) add(name)
   return agents.size === 0 ? undefined : `standing state (auto): agents=[${[...agents].join(', ')}]`
 }
 
@@ -312,6 +344,9 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
   const absorbedSeqs: number[] = []
   const absorbedLines: string[] = []
   const absorbedBlockIds: string[] = []
+  // Consolidation replaces an old checkpoint with a one-line pointer, so its
+  // `standing state` line disappears unless it is lifted into the new one.
+  const carriedAgents = new Set<string>()
   let start = firstZone2
   if (consolidate) {
     start = nodes.findIndex((node) => node.zone === 1)
@@ -326,6 +361,12 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
       const folded = typeof fromSummary === 'string' && fromSummary.length > 0 ? fromSummary.replace(/^folded /, '').replace(/ messages?$/, '') : (/folded (\d+) message/.exec(text)?.[1] ?? '?')
       absorbedSeqs.push(node.seq)
       if (node.blockId !== undefined) absorbedBlockIds.push(node.blockId)
+      for (const match of text.matchAll(/standing state \(auto\): agents=\[([^\]]*)\]/g)) {
+        for (const name of (match[1] ?? '').split(',')) {
+          const trimmed = name.trim()
+          if (trimmed.length > 0) carriedAgents.add(trimmed)
+        }
+      }
       absorbedLines.push(`- earlier fold (seq ${node.seq}, ${folded} msgs) →ctx_recall({ id: "${node.blockId ?? 'unknown'}" })`)
     }
   }
@@ -364,6 +405,7 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
       bytes: Buffer.byteLength(text, 'utf8'),
       role,
       excerpt,
+      detail: role === 'assistant' ? agentCallsOf(event) : '',
       files: role === 'assistant' ? filesOf(event) : [],
       error: isErrorEvent(event),
     })
@@ -408,7 +450,7 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
   const estimatedTokens =
     mode === 'index'
       ? indexEstimate
-      : estimateTokens(renderFoldAggregate(entries, entries[0]?.seq ?? firstSeq, lastSeq, 'blk_0000000000000000', absorbedLines))
+      : estimateTokens(renderFoldAggregate(entries, entries[0]?.seq ?? firstSeq, lastSeq, 'blk_0000000000000000', absorbedLines, carriedAgents))
 
   const groups: number[] = []
   for (const entry of entries) {
@@ -426,6 +468,7 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
     mode,
     estimatedTokens,
     absorbedLines,
+    carriedAgents,
     absorbedBlockIds,
   }
 }
@@ -465,13 +508,13 @@ export function materializeFold(
   const blockId = blockIdFor(1, fullIndex, members)
   const summary = options?.summary?.trim() ?? ''
   const absorbed = draft.absorbedLines.length > 0 ? [...draft.absorbedLines] : []
-  const standing = standingStateLine(draft.entries)
+  const standing = standingStateLine(draft.entries, draft.carriedAgents)
   const text =
     summary.length > 0
       ? [summary, '', ...(standing === undefined ? [] : [standing]), ...absorbed, ...renderFoldFooter(blockId)].join('\n')
       : draft.mode === 'index'
         ? fullIndex
-        : renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed)
+        : renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed, draft.carriedAgents)
   return {
     startSeq: draft.startSeq,
     endSeq: draft.endSeq,

@@ -13,5 +13,6 @@ ref/
 *.sqlite-journal
 diag.log
 diag.log.*
+acl-recovery/
 *.tmp
 .tmp-*

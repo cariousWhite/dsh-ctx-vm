@@ -135,7 +135,10 @@ const ConfigSchema = Schema.object({
   objectify: Schema.object({
     enabled: Schema.boolean().default(true).volatile(),
     minBytes: positiveInt(4096).volatile(),
-    exemptReadMaxBytes: positiveInt(8192).volatile(),
+  // Aligned with `MAX_PAGE_CHARS` in tools-recall: below that size one
+  // `ctx_recall` returns the whole object anyway, so externalising it only adds
+  // a card plus a round trip. Above it, the card is the only way to page.
+  exemptReadMaxBytes: positiveInt(16 * 1024).volatile(),
     headLines: positiveInt(8),
     tailLines: positiveInt(6),
     errorFrames: positiveInt(3),

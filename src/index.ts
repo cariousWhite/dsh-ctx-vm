@@ -153,6 +153,10 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
           retainTokens: config.zone.retainTokens,
           minBatch: config.cadoc.minBatchTokens,
           cap: config.cadoc.absoluteRotCap,
+          // These two decide what ever reaches a card; without them the only way
+          // to know whether a profile overrode them was to read the patch file.
+          minBytes: config.objectify.minBytes,
+          exemptRead: config.objectify.exemptReadMaxBytes,
           foldApply: config.fold.apply,
           logging: config.logging,
         }),

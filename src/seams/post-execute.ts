@@ -25,7 +25,9 @@ import type { CtxVmConfig } from '../config.ts'
 import type { Logger } from '../log.ts'
 
 /** Tools whose output must stay byte-exact: re-archiving them invites a loop. */
-const EXEMPT_TOOLS = new Set(['ctx_recall', 'ctx_pin', 'ctx_vm'])
+// Skill bodies are instructions the model must follow verbatim: a card that
+// hides the middle of a rulebook is worse than the tokens it saves.
+const EXEMPT_TOOLS = new Set(['ctx_recall', 'ctx_pin', 'ctx_vm', 'skill'])
 
 /** Collaborators needed by the tool-result pipeline. */
 export interface EntryDefenceDeps {
@@ -179,6 +181,7 @@ export function applyObjectify(
   text: string,
   config: CtxVmConfig,
   preamble?: string,
+  ok?: boolean,
 ): string | undefined {
   const bytes = Buffer.byteLength(text, 'utf8')
   const rules = config.objectify
@@ -195,7 +198,7 @@ export function applyObjectify(
   // (unlinking ~10% of the archive) only runs once the high watermark is crossed.
   store.gc(config.store, object.hash)
   const card = renderObjectCard(
-    { tool, argsLabel: summarizeArgs(args), text, bytes: object.bytes, lines: object.lines, hash: object.hash },
+    { tool, argsLabel: summarizeArgs(args), text, bytes: object.bytes, lines: object.lines, hash: object.hash, ok },
     { headLines: rules.headLines, tailLines: rules.tailLines, errorFrames: rules.errorFrames, maxLineChars: 160 },
   )
   const full = preamble === undefined ? card : `${preamble}\n${card}`
@@ -234,7 +237,7 @@ export function transformToolResult(
 
     // Externalize first: the card decides whether the model ever saw these
     // bytes, and the dedupe ledger must record that same answer.
-    const card = applyObjectify(store, exec.name, exec.arguments, text, deps.config)
+    const card = applyObjectify(store, exec.name, exec.arguments, text, deps.config, undefined, result.isError === false)
     const handle = card === undefined ? undefined : /handle (obj:[0-9a-f]{16})/.exec(card)?.[1]
     // Book the saving only for a card that is actually shown to the model.
     const deliver = (payload: string): string => {

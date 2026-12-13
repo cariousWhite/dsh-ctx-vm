@@ -19,7 +19,11 @@ const MAX_LIMIT = 400
 /** Description shown to the model. */
 const DESCRIPTION = `Retrieve the exact original bytes of an archived tool output, or search every archived output and frozen block.
 Use id "obj:<hash>" (from an object card) to page the original text, or query keywords to find which archive matched.
-Paging uses 1-based offset and a line limit; the response reports the total line count and whether it was truncated.`
+Add grep with an id to locate text inside one handle (literal, case-insensitive) instead of paging towards it.
+Use list to see the handles this session archived, newest first, when a card handle was lost.
+Use status for the live zone breakdown and fold counters.
+Paging uses 1-based offset and a line limit; the response reports the total line count and whether it was truncated.
+For plain objects the page header counts archive positions; a \`read\` object keeps its <path>/<type>/<content> header, and the page says by how many lines it shifts the file's own numbering.`
 
 export const PARAMETERS: Record<string, unknown> = {
   type: 'object',
@@ -31,6 +35,11 @@ export const PARAMETERS: Record<string, unknown> = {
     offset: { type: 'integer', description: '1-based first line of the page. Defaults to 1.' },
     limit: { type: 'integer', description: `Lines per page. Defaults to ${DEFAULT_LIMIT}, maximum ${MAX_LIMIT}.` },
     status: { type: 'boolean', description: 'Return the live zone breakdown and fold counters instead of a page.' },
+    list: { type: 'boolean', description: 'List the handles archived in this session, newest first, one line each. Use it when a card handle was lost.' },
+    grep: { type: 'string', description: 'Literal text to find inside one handle (case-insensitive). Use together with id.' },
+    before: { type: 'integer', description: 'Context lines before each grep match. Defaults to 2, maximum 10.' },
+    after: { type: 'integer', description: 'Context lines after each grep match. Defaults to 4, maximum 10.' },
+    kind: { type: 'string', description: 'With list: keep only objects whose kind starts with this prefix, e.g. "tool:bash".' },
   },
 }
 
@@ -55,6 +64,14 @@ export interface RecallArgs {
   offset?: number
   /** Return the live zone breakdown and fold counters instead of a page. */
   status?: boolean
+  /** List this session's handles instead of returning a page. */
+  list?: boolean
+  /** Literal, case-insensitive text to locate inside one handle. */
+  grep?: string
+  before?: number
+  after?: number
+  /** With `list`: filter by object kind prefix. */
+  kind?: string
   limit?: number
 }
 
@@ -75,9 +92,19 @@ export interface RecallValue {
  */
 const MAX_PAGE_CHARS = 16 * 1024
 
-function page(text: string, offset: number, limit: number): { text: string; lines: number; totalLines: number; truncated: boolean } {
+/**
+ * One line-splitting rule for the whole tool: a trailing newline is not a line.
+ * The pager and `grep` used to disagree by one, so a `grep` heading reported
+ * 229 lines for an object the pager called 228.
+ */
+function linesOf(text: string): string[] {
   const all = text.split('\n')
   if (all.length > 0 && all[all.length - 1] === '') all.pop()
+  return all
+}
+
+function page(text: string, offset: number, limit: number): { text: string; lines: number; totalLines: number; truncated: boolean } {
+  const all = linesOf(text)
   const start = Math.max(0, offset - 1)
   const slice = all.slice(start, start + limit)
   // Accumulate whole lines so the reported count is the count actually emitted:
@@ -112,6 +139,63 @@ function page(text: string, offset: number, limit: number): { text: string; line
  * under the full hash, blocks under their `blk_` id, so the display form is
  * chosen here and both spellings are tolerated on the way back in.
  */
+const GREP_CONTEXT_MAX = 10
+
+/**
+ * A `read` object keeps the `<path>`/`<type>`/`<content>` wrapper, so archive
+ * line N is file line N-(wrapper length). The page itself shows each line with
+ * the file's own number, so without this note the header and the body disagree
+ * and a citation like `#L1180` becomes ambiguous.
+ */
+function envelopeNote(text: string): string {
+  const lines = text.split('\n')
+  if (!/^<path>/.test(lines[0] ?? '')) return ''
+  const index = lines.findIndex((line) => /^<content>\s*$/.test(line))
+  if (index < 0) return ''
+  const wrapper = index + 1
+  return `(archive keeps a ${wrapper}-line <path>/<type>/<content> header: archive line N = file line N-${wrapper}; each line shows the file's own number)\n`
+}
+
+/**
+ * Locate literal text inside one handle.
+ *
+ * Matching is a case-insensitive substring, never a regular expression: a
+ * model-supplied pattern with nested quantifiers would block the host's single
+ * thread, and the plugin must not be able to stall the agent loop. Output obeys
+ * the same page cap as any other read.
+ */
+function grepWithin(text: string, needle: string, before: number, after: number): RecallValue {
+  const lines = linesOf(text)
+  const lower = needle.toLowerCase()
+  const keep = new Set<number>()
+  let matches = 0
+  for (let index = 0; index < lines.length; index++) {
+    if (!(lines[index] ?? '').toLowerCase().includes(lower)) continue
+    matches++
+    const from = Math.max(0, index - before)
+    const to = Math.min(lines.length - 1, index + after)
+    for (let cursor = from; cursor <= to; cursor++) keep.add(cursor)
+  }
+  if (matches === 0) {
+    return { kind: 'grep', id: '', lines: 0, totalLines: lines.length, truncated: false, text: `No line contains "${needle}" (searched ${lines.length} lines).` }
+  }
+  const out: string[] = [`${matches} match${matches === 1 ? '' : 'es'} for "${needle}" of ${lines.length} lines:`]
+  let used = 0
+  let previous = -2
+  for (const index of [...keep].sort((left, right) => left - right)) {
+    if (previous >= 0 && index > previous + 1) out.push('  …')
+    const row = `${index + 1} | ${lines[index] ?? ''}`
+    if (used + row.length + 1 > MAX_PAGE_CHARS) {
+      out.push(`  … capped at ${MAX_PAGE_CHARS} chars; ${keep.size} lines matched in total …`)
+      break
+    }
+    out.push(row)
+    used += row.length + 1
+    previous = index
+  }
+  return { kind: 'grep', id: '', lines: out.length, totalLines: lines.length, truncated: out.length < keep.size + 1, text: out.join('\n') }
+}
+
 function displayHandle(kind: string, id: string): string {
   return kind === 'object' ? `obj:${shortHandle(id, 16)}` : id
 }
@@ -140,6 +224,22 @@ export function resolveHandle(registry: StoreRegistry, sessionId: string, handle
 export function recall(registry: StoreRegistry, sessionId: string, args: RecallArgs, sessionView?: unknown, zone?: { tailTurns: number; retainTokens: number }, getLlm?: () => unknown, configView?: () => Record<string, unknown>, promptView?: (sessionId: string) => { lastPrompt: number; ceiling: number } | undefined): RecallValue {
   const limit = Math.min(Math.max(1, Math.floor(args.limit ?? DEFAULT_LIMIT)), MAX_LIMIT)
   const offset = Math.max(1, Math.floor(args.offset ?? 1))
+  // Four mutually exclusive entry points. Silently picking one used to look
+  // like pagination doing nothing, so a second entry key is an explicit error.
+  const hasId = typeof args.id === 'string' && args.id.length > 0
+  const hasQuery = typeof args.query === 'string' && args.query.length > 0
+  const entries = [hasId, hasQuery, args.status === true, args.list === true].filter(Boolean).length
+  if (entries > 1) {
+    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass exactly one of: id, query, status, list.' }
+  }
+  // grep and its context knobs address one handle; without an id there is
+  // nothing to search, and the generic message would hide that.
+  if (!hasId && !hasQuery && args.status !== true && args.list !== true && (typeof args.grep === 'string' || args.before !== undefined || args.after !== undefined)) {
+    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'grep, before and after need an id: pass the handle from a card together with grep.' }
+  }
+  if (entries === 0) {
+    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass one of: id (a handle), query (keywords), status (zone report) or list (recent handles).' }
+  }
   if (typeof args.id === 'string' && args.id.length > 0) {
     const resolved = resolveHandle(registry, sessionId, args.id)
     if (resolved === undefined) {
@@ -166,11 +266,24 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
         text: `No archived object or block matches "${args.id}". Use ctx_recall({ query: "<keywords>" }) to locate it.`,
       }
     }
+    if (typeof args.grep === 'string' && args.grep.length > 0) {
+      const before = Math.min(Math.max(0, Math.floor(args.before ?? 2)), GREP_CONTEXT_MAX)
+      const after = Math.min(Math.max(0, Math.floor(args.after ?? 4)), GREP_CONTEXT_MAX)
+      return { ...grepWithin(resolved.text, args.grep, before, after), id: resolved.id }
+    }
     const paged = page(resolved.text, offset, limit)
-    // Silently ignoring `query` used to look like pagination doing nothing.
-    const notice =
-      typeof args.query === 'string' && args.query.length > 0 ? '(query ignored — pass id or query, not both)\n' : ''
-    return { kind: resolved.kind, id: resolved.id, ...paged, text: `${notice}${paged.text}` }
+    return { kind: resolved.kind, id: resolved.id, ...paged, text: `${envelopeNote(resolved.text)}${paged.text}` }
+  }
+  if (args.list === true) {
+    const rows = registry.get(sessionId).listObjects(limit, typeof args.kind === 'string' && args.kind.length > 0 ? args.kind : undefined)
+    if (rows.length === 0) {
+      return { kind: 'list', id: '', lines: 0, totalLines: 0, truncated: false, text: 'This session has archived nothing yet. Lower objectify.minBytes to archive more, or check that objectify.enabled is on.' }
+    }
+    const lines = rows.map((row) => {
+      const stamp = new Date(row.createdAt).toISOString().slice(0, 16).replace('T', ' ')
+      return `obj:${shortHandle(row.hash, 16)} | ${row.kind} | ${row.bytes}B ${row.lines}L | ${stamp} UTC | ${row.preview ?? ''}`
+    })
+    return { kind: 'list', id: '', lines: lines.length, totalLines: rows.length, truncated: false, text: lines.join('\n') }
   }
   if (args.status === true) {
     const store = registry.get(sessionId)

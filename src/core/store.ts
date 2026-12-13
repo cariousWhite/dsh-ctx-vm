@@ -159,6 +159,20 @@ export function sanitizeSessionId(sessionId: string): string {
 }
 
 /** Relative path of one object's bytes inside the archive. */
+/** First meaningful line, clipped: the one-line hint a listing can afford. */
+function previewOf(text: string): string {
+  let scanned = 0
+  for (const line of text.split('\n')) {
+    if (++scanned > 40) break
+    const trimmed = line.trim()
+    if (trimmed.length === 0) continue
+    // A JSON body opens with `{` or `[`: that line says nothing about the object.
+    if (/^[[\]{}]+$/.test(trimmed)) continue
+    return trimmed.length <= 80 ? trimmed : `${trimmed.slice(0, 79)}…`
+  }
+  return ''
+}
+
 export function objectRelativePath(hash: string): string {
   return join(OBJECT_DIR, hash.slice(0, 2), `${hash}.bin`)
 }
@@ -231,7 +245,9 @@ function openIndex(file: string, dir: string): DatabaseSync {
   db.exec('PRAGMA busy_timeout = 4000')
   db.exec(`PRAGMA application_id = ${APPLICATION_ID}`)
   db.exec(DDL)
-  ensureColumn(db, 'read_ledger', 'handle', 'TEXT')
+ensureColumn(db, 'read_ledger', 'handle', 'TEXT')
+// `preview` lets `list` show a one-line hint without opening twenty files.
+ensureColumn(db, 'objects', 'preview', 'TEXT')
   migrateBodiesToFiles(db, dir)
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
   let fts = true
@@ -454,19 +470,49 @@ export class CtxStore {
       }
     }
     const insert = this.db
-      .prepare('INSERT INTO objects(hash, bytes, lines, kind, media, created_at) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING')
-      .run(hash, bytes, lines, entry.kind, entry.media, Date.now())
+      .prepare('INSERT INTO objects(hash, bytes, lines, kind, media, created_at, preview) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING')
+      .run(hash, bytes, lines, entry.kind, entry.media, Date.now(), previewOf(entry.text))
     // Bytes are shared by content hash, but each session needs its own index
     // row: when session B re-reads a file session A already archived, the
     // `objects` insert reports `changes === 0`, and B would never be able to
     // search its own archive. `session_objects` records first touch per session.
-    if (this.ftsEnabled) {
-      const owned = this.db
-        .prepare('INSERT OR IGNORE INTO session_objects(session_id, hash) VALUES(?, ?)')
-        .run(this.sessionId, hash)
-      if (Number(owned.changes ?? 0) > 0) this.indexText('object', hash, entry.kind, entry.text)
-    }
+    // Ownership is bookkeeping, not search: `list` must work with the FTS index
+    // off, so the row is always recorded and only indexing is guarded.
+    const owned = this.db
+      .prepare('INSERT OR IGNORE INTO session_objects(session_id, hash) VALUES(?, ?)')
+      .run(this.sessionId, hash)
+    if (this.ftsEnabled && Number(owned.changes ?? 0) > 0) this.indexText('object', hash, entry.kind, entry.text)
     return { hash, bytes, lines, kind: entry.kind, media: entry.media, text: entry.text }
+  }
+
+  /**
+   * Handles archived by *this* session, newest first.
+   *
+   * The `objects` table is shared by every session in the profile, so the join
+   * through `session_objects` is the isolation boundary: a listing built on
+   * `objects` alone would leak another conversation's first lines.
+   */
+  listObjects(limit: number, kind?: string): Array<{ hash: string; kind: string; bytes: number; lines: number; createdAt: number; preview: string | null }> {
+    const rows = (kind === undefined
+      ? this.db
+          .prepare(
+            `SELECT o.hash, o.kind, o.bytes, o.lines, o.created_at AS createdAt, o.preview
+               FROM session_objects s JOIN objects o ON o.hash = s.hash
+              WHERE s.session_id = ?
+              ORDER BY o.created_at DESC, o.hash DESC
+              LIMIT ?`,
+          )
+          .all(this.sessionId, limit)
+      : this.db
+          .prepare(
+            `SELECT o.hash, o.kind, o.bytes, o.lines, o.created_at AS createdAt, o.preview
+               FROM session_objects s JOIN objects o ON o.hash = s.hash
+              WHERE s.session_id = ? AND o.kind LIKE ?
+              ORDER BY o.created_at DESC, o.hash DESC
+              LIMIT ?`,
+          )
+          .all(this.sessionId, `${kind}%`, limit)) as Array<{ hash: string; kind: string; bytes: number; lines: number; createdAt: number; preview: string | null }>
+    return rows
   }
 
   /** True when a fold already replaced this event in the visible surface. */
