@@ -95,7 +95,8 @@ test('a fold on a real session collapses the surface and keeps deriveMessages va
 
     const after = session.deriveMessages()
     assert.ok(after.length < before.length, 'the fold removes messages from the derived history')
-    assert.equal(after.length, before.length - plan.nodeCount + 1, 'exactly one checkpoint replaces the range')
+    // One checkpoint replaces the range, and one receipt is appended after it.
+    assert.equal(after.length, before.length - plan.nodeCount + 2, 'a checkpoint replaces the range, a receipt appends')
     assert.equal(pairingBalanced(after), true, 'no tool call may be orphaned by the fold')
 
     const checkpoint = after.find((message) => message.source?.kind === 'ctxvm-checkpoint')
@@ -120,8 +121,13 @@ test('the checkpoint carries its block id and the archive can expand it back', (
     assert.equal(blocks.length, 1)
     assert.deepEqual(store.expandBlock(blocks[0].id).seqs, plan.shadowedSeqs, 'lineage covers every folded sequence')
 
-    const last = session.snapshotEvents?.() ?? session.eventAt(session.seq - 1)
-    const checkpoint = Array.isArray(last) ? last.at(-1) : last
+    // The receipt is appended behind the checkpoint, so pick by kind.
+    const events = (() => {
+      const value = session.snapshotEvents?.()
+      if (Array.isArray(value)) return value
+      return []
+    })()
+    const checkpoint = events.findLast((event) => event.data?.source?.kind === 'ctxvm-checkpoint')
     assert.equal(checkpoint.data.source.blockId, blocks[0].id)
 
     const projection = projectSession(session, { tailTurns: 2 })

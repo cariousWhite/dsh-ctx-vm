@@ -421,6 +421,11 @@ function applyPlan(
   // fold from the plugin silently eating history, and a model reading the log
   // later sees a summary it did not ask for. One line, appended last, is the
   // whole difference.
+  //
+  // `surfaceOp: 'append'` is what makes it visible: DSH keeps replacement
+  // copies model-only on purpose ("a landed replacement would erase
+  // conversation the user already saw"), so the checkpoint itself never reaches
+  // the human transcript. This event is the only thing a user can see.
   try {
     session.append(
       'user/message',
@@ -430,7 +435,7 @@ function applyPlan(
         content: [{ type: 'text', text: `[ctx-vm] ${label}；原文 ctx_recall({ id: "${plan.blockId}" })` }],
         source: { kind: 'ctxvm-fold-notice', form: 'notice', blockId: plan.blockId },
       },
-      {},
+      { surfaceOp: 'append' },
     )
   } catch (error) {
     // A receipt must never cost a fold: the checkpoint is the substance.

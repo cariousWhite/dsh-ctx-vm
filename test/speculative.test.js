@@ -241,6 +241,10 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     assert.equal(receipt.data.source.kind, 'ctxvm-fold-notice')
     assert.equal(receipt.data.source.blockId, committed.data.source.blockId)
     assert.match(receipt.data.content[0].text, /折页 #1/)
+    // DSH keeps replacement copies model-only, so an append receipt is the one
+    // event that reaches the human transcript. Without this marker it is
+    // invisible to the user, which is exactly what happened once already.
+    assert.equal(receipt.surfaceOp, 'append')
   } finally {
     resetPending()
     h.cleanup()
