@@ -62,6 +62,16 @@ export function buildSidecarOptions(input: SidecarInput): Record<string, unknown
  */
 export const SIDECAR_TIMEOUT_MS = 25_000
 
+/**
+ * Output ceiling for one summary request.
+ *
+ * Not a budget: nothing asks the model to stay under it, it only exists so a
+ * runaway generation cannot bill forever. It was briefly lowered to 4000 to
+ * "match the instruction", which cut briefings mid-sentence and threw them
+ * away — the failure `c18c014` exists to prevent. Keep it out of reach.
+ */
+export const SUMMARY_RUNWAY_TOKENS = 8_000
+
 /** One collected summary. */
 export interface SidecarResult {
   ok: boolean

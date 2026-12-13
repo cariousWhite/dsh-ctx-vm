@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildSidecarOptions, foldSummaryInstruction, runSidecar } from '../lib/core/sidecar.js'
+import { buildSidecarOptions, foldSummaryInstruction, runSidecar, SUMMARY_RUNWAY_TOKENS } from '../lib/core/sidecar.js'
+
+test('the summary runway stays out of reach of an honest answer', () => {
+  // Regression: it was halved to 4000 to "match the instruction", which cut
+  // briefings mid-sentence and made a paid summary unusable. There is no budget
+  // here, only a guard against a runaway generation.
+  assert.ok(SUMMARY_RUNWAY_TOKENS >= 8_000, `runway is ${SUMMARY_RUNWAY_TOKENS}`)
+})
 
 // Real message objects: the prefix must be passed through untouched, because a
 // tool result without `toolCallId` is rejected upstream.

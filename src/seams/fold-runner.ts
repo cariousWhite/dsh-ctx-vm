@@ -12,7 +12,7 @@ import { Config } from '../config.ts'
 import type { StoreRegistry } from '../core/store.ts'
 import type { Logger } from '../log.ts'
 import type { TrackerRegistry } from '../state.ts'
-import { FOLD_SUMMARY_INSTRUCTION, SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
+import { FOLD_SUMMARY_INSTRUCTION, SIDECAR_TIMEOUT_MS, SUMMARY_RUNWAY_TOKENS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens } from '../core/tokens.ts'
 import { buildSummaryTranscript } from '../core/transcript.ts'
 import {
@@ -442,9 +442,10 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
         model: String(context?.model),
         // Real prose with tool output stubbed, built and priced by `prepare`.
         digest: prepared.transcript,
-        // A runaway guard, not a budget: the instruction asks for 400-700
-        // tokens, and a thinking model burns part of this on reasoning.
-        maxTokens: 4_000,
+        // A runaway guard, not a budget: nothing caps the summary, this is just
+        // a number no honest answer reaches. Halving it cut briefings
+        // mid-sentence — the exact failure c18c014 removed.
+        maxTokens: SUMMARY_RUNWAY_TOKENS,
         sessionId: String(session.id),
       })
       const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
@@ -571,7 +572,7 @@ export async function startSpeculativeFold(deps: FoldRunnerDeps, session: Foldab
       provider: String(context.provider),
       model: String(context.model),
       digest: prepared.transcript,
-      maxTokens: 4_000,
+      maxTokens: SUMMARY_RUNWAY_TOKENS,
       sessionId: id,
       signal: entry.controller.signal,
     })
@@ -723,7 +724,7 @@ async function retryBriefing(deps: FoldRunnerDeps, session: FoldableSession, sig
     provider: String(context.provider),
     model: String(context.model),
     digest: transcript,
-    maxTokens: 4_000,
+    maxTokens: SUMMARY_RUNWAY_TOKENS,
     sessionId: id,
   })
   const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
