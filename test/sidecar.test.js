@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildSidecarOptions, runSidecar, sidecarInstruction } from '../lib/core/sidecar.js'
+import { buildSidecarOptions, foldSummaryInstruction, runSidecar } from '../lib/core/sidecar.js'
 
 // Real message objects: the prefix must be passed through untouched, because a
 // tool result without `toolCallId` is rejected upstream.
@@ -42,14 +42,17 @@ test('empty tool lists are omitted rather than sent as an empty array', () => {
   assert.equal(Object.hasOwn(options, 'tools'), false)
 })
 
-test('the instruction names every message and demands strict JSON', () => {
-  const text = sidecarInstruction([
-    { type: 'user/message', seq: 1, data: {} },
-    { type: 'assistant/message', seq: 2, data: {} },
-  ])
-  assert.match(text, /strict JSON/)
-  assert.match(text, /seq 1 user\/message/)
-  assert.match(text, /goal_delta/)
+test('the fold instruction asks for the five sections, procedures first among the facts', () => {
+  const text = foldSummaryInstruction()
+  // Markdown, not JSON: a summary full of command lines and code fences breaks
+  // JSON parsing and throws away the whole paid answer.
+  assert.doesNotMatch(text, /strict JSON/)
+  for (const section of ['Standing State', 'Procedures & Commands', 'Decisions & Constraints', 'Open Work & Errors', 'Files & Symbols']) {
+    assert.match(text, new RegExp(`^## ${section.replace(/&/g, '\\&')}`, 'm'))
+  }
+  assert.match(text, /verbatim/i, 'identifiers are copied, not paraphrased')
+  assert.match(text, /forbid/i, 'a prohibition is as important as an allowed command')
+  assert.match(text, /never invent/i)
 })
 
 test('deltas are joined, not whole blocks', async () => {

@@ -1,10 +1,11 @@
 /**
  * Fold runner: project, price, archive, summarise and commit one fold.
  *
- * The synchronous path is the deterministic directory. The asynchronous path may
- * add an LLM summary (Step 2) whose cost is booked against the fold; when the
- * summary is unavailable, fails or is too expensive, the deterministic directory
- * is used unchanged.
+ * The synchronous path is the deterministic directory — it also serves the
+ * overflow rescue, where waiting 25s for a model is not an option. The
+ * asynchronous (idle) path asks the model for a structured briefing of every
+ * fold that carries real prose, and falls back to the directory only when no
+ * model route exists or the call fails; in that case the checkpoint says so.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { Config } from '../config.ts'
@@ -12,8 +13,10 @@ import type { StoreRegistry } from '../core/store.ts'
 import type { Logger } from '../log.ts'
 import type { TrackerRegistry } from '../state.ts'
 import { SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
-import { estimateTokens, truncateToTokens } from '../core/tokens.ts'
-import { captureBaseline, commitFold, materializeFold, planFoldDraft, renderFoldAggregate } from '../core/fold.ts'
+import { estimateTokens } from '../core/tokens.ts'
+import { buildSummaryTranscript } from '../core/transcript.ts'
+import { capSummaryPriority, mergeSummarySections } from '../core/checkpoint.ts'
+import { captureBaseline, commitFold, materializeFold, planFoldDraft, type FoldDraft, type FoldSource } from '../core/fold.ts'
 import { evaluateGate, baseHeavy, effectiveResidualTurns } from '../core/gate.ts'
 import { evaluateReplace } from '../core/planner.ts'
 import { projectSession, textOfEvent, type ProjectEvent } from '../core/project.ts'
@@ -269,23 +272,17 @@ export function foldOnce(deps: FoldRunnerDeps, session: FoldableSession, signal?
 }
 
 /**
- * Same as {@link foldOnce}, but a heavy fold may ask the model for a structured
- * summary first. Any failure (no llm, no routing, timeout, empty text, or a
- * summary that costs more than it saves) silently falls back to the
- * deterministic directory, so precision never depends on the model answering.
+ * Prose below this is small enough that the deterministic directory plus the
+ * object cards already cover it losslessly: one short exchange and a large tool
+ * output owes nothing to a summary, and paying for one would be waste.
+ *
+ * Above it, the summary is mandatory. It used to be priced against the fold's
+ * expected earnings, which is how 14 of 17 folds ended up on a directory that
+ * had already thrown away the middle of every message — and how the sentence
+ * "a `v*` tag publishes via GitHub Actions; never run `npm publish` locally"
+ * disappeared before any model could read it.
  */
-/** Keep a paid-for summary when it overshoots: cut whole sections, never mid-line. */
-function capSummary(text: string, maxTokens: number): string {
-  if (estimateTokens(text) <= maxTokens) return text
-  const parts = text.split(/\n(?=## )/)
-  let out = ''
-  for (const part of parts) {
-    const next = out.length === 0 ? part : `${out}\n${part}`
-    if (estimateTokens(next) > maxTokens) break
-    out = next
-  }
-  return out.length === 0 ? truncateToTokens(text, maxTokens) : `${out}\n[summary truncated to the fold budget; originals via ctx_recall]`
-}
+const MIN_SUMMARY_PROSE_BYTES = 2_048
 
 /**
  * One fold per session at a time. The sidecar await is up to 15s, long enough
@@ -309,70 +306,71 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   if (prepared === undefined) return undefined
 
   let summary: string | undefined
+  let summaryUnavailable: string | undefined
   let costTokens = 0
   const context = session.requestContext?.()
   const llm = deps.getLlm?.() ?? deps.llm
-  // A budget of 0 means "no sidecar": asking the provider for zero output tokens
-  // is an error on every API, not a way to turn summaries off.
-  const wantsSummary =
-    prepared.draft.mode === 'aggregate' &&
-    llm !== undefined &&
-    context?.provider !== undefined &&
-    context.model !== undefined
-  if (wantsSummary && signal?.aborted !== true) {
-    const digest = renderFoldAggregate(prepared.draft.entries, prepared.draft.startSeq, prepared.draft.endSeq, 'blk_pending').slice(0, 32_000)
-    // Decide affordability *before* spending: the sidecar is a fresh, uncached
-    // request and output costs several times input, so paying first and judging
-    // afterwards would burn money on summaries that are then thrown away.
-    const estInput = estimateTokens(digest) + 400
-    // Charge the *expected* output, not the anti-truncation ceiling: with the
-    // full 2000-token ceiling a 128k session needed ~125k tokens saved before a
-    // summary was ever affordable, so the sidecar never ran on real sessions.
-    // Expected output, not a ceiling: the instruction asks for 300-500 tokens.
-    const estCost = estInput + 600 * 3
-    const grossEarning = effectiveResidualTurns(deps.config.cadoc.residualTurns, prepared.tracker.usage.requests) * prepared.evaluation.savedTokensPerTurn * deps.config.cadoc.cachePriceRatio
-    // The sidecar is worth 40% of the fold's expected earning, not 25%: at 25% a
-    // fold had to save ~180k tokens before a summary was affordable, so 10 of 12
-    // aggregate folds ran on the deterministic directory alone.
-    if (estCost > grossEarning * 0.4) {
-      prepared.store.bumpStat('folds_summary_too_expensive')
-      deps.log.debug(`summary skipped: est cost ${Math.round(estCost)} > ${Math.round(grossEarning * 0.4)}`)
+  const proseBytes = prepared.draft.entries.reduce(
+    (total, entry) => total + (entry.role === 'user' || entry.role === 'assistant' ? entry.bytes : 0),
+    0,
+  )
+  const canSummarise = llm !== undefined && context?.provider !== undefined && context.model !== undefined
+  if (proseBytes < MIN_SUMMARY_PROSE_BYTES) {
+    prepared.store.bumpStat('folds_summary_skipped_small')
+  } else if (signal?.aborted === true) {
+    summaryUnavailable = 'aborted'
+  } else if (!canSummarise) {
+    summaryUnavailable = 'no llm route'
+  } else {
+    // The transcript is real prose with tool output stubbed, not the
+    // deterministic directory: the directory is already cut to the first and
+    // last hundred characters of every message, which is precisely the text
+    // that lost the release procedure.
+    const transcript = buildSummaryTranscript(session, prepared.draft)
+    const request = buildFoldSummaryOptions({
+      provider: String(context?.provider),
+      model: String(context?.model),
+      digest: transcript,
+      // A runaway guard, not a budget: the instruction asks for 400-700 tokens
+      // and no honest answer reaches this.
+      maxTokens: 8_000,
+      sessionId: String(session.id),
+    })
+    const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
+    const text = result.ok ? result.text.trim() : ''
+    if (text.length === 0) {
+      summaryUnavailable = result.reason ?? 'empty'
+      prepared.store.bumpStat('folds_summary_fallback')
+      // The logger may not be wired to a file in every profile, so keep the
+      // reason where `ctx_recall({status:true})` can show it.
+      prepared.store.bumpStat(`fold_sidecar_fail:${summaryUnavailable.slice(0, 60)}`)
+      deps.log.info(`summary unavailable (${summaryUnavailable}); the checkpoint will say so`)
     } else {
-      const options = buildFoldSummaryOptions({
-        provider: String(context.provider),
-        model: String(context.model),
-        digest,
-        // A runaway guard, not a budget: the instruction asks for 300-500 tokens
-        // and no honest answer reaches this. Raising it removed the case where a
-        // good summary was cut mid-sentence at 3000 and thrown away.
-        maxTokens: 8_000,
-        sessionId: String(session.id),
-      })
-      const result = await runSidecar(llm as SidecarLlm, options, SIDECAR_TIMEOUT_MS, signal)
-      const text = result.ok ? result.text.trim() : ''
-      if (text.length > 0) {
-        // Measure the cap against what the summary *replaces*, not against the
-        // checkpoint it replaces it with: `draft.estimatedTokens` is the ~250
-        // token directory, so 40% of it truncated a paid 2000-token summary to a
-        // few hundred characters.
-        const shadowed = new Set(prepared.draft.shadowedSeqs)
-        const shadowedTokens = prepared.projection.snapshot.nodes
-          .filter((node) => shadowed.has(node.seq))
-          .reduce((total, node) => total + node.estTokens, 0)
-        const cap = Math.round(shadowedTokens * 0.4)
-        summary = capSummary(text, cap)
-        costTokens = estCost
-      } else {
-        prepared.store.bumpStat('folds_summary_fallback')
-        // The logger may not be wired to a file in every profile, so keep the
-        // reason where `ctx_recall({status:true})` can show it.
-        prepared.store.bumpStat(`fold_sidecar_fail:${(result.reason ?? 'empty').slice(0, 60)}`)
-        deps.log.info(`summary unavailable (${result.reason ?? 'empty'}); using the deterministic directory`)
-      }
+      // Measure the cap against what the summary *replaces*, not against the
+      // checkpoint it replaces it with. 25% keeps a large fold's briefing from
+      // eating the savings, and the hard cap stops a 400k fold from buying a
+      // 100k-token briefing.
+      const shadowed = new Set(prepared.draft.shadowedSeqs)
+      const shadowedTokens = prepared.projection.snapshot.nodes
+        .filter((node) => shadowed.has(node.seq))
+        .reduce((total, node) => total + node.estTokens, 0)
+      const cap = Math.min(1_200, Math.round(shadowedTokens * 0.25))
+      summary =
+        prepared.draft.absorbedTexts.length > 0
+          ? // Consolidation merges deterministically; the model never retells an
+            // older summary, because retelling is where facts drift away.
+            mergeSummarySections(prepared.draft.absorbedTexts, text, cap)
+          : capSummaryPriority(text, cap)
+      costTokens = estimateTokens(transcript) + estimateTokens(text) * 3
     }
   }
 
-  const plan = materializeFold(session, prepared.draft, (event) => archiveEvent(prepared.store, event), summary === undefined ? undefined : { summary })
+  const plan = materializeFold(
+    session,
+    prepared.draft,
+    (event) => archiveEvent(prepared.store, event),
+    summary === undefined ? (summaryUnavailable === undefined ? undefined : { summaryUnavailable }) : { summary },
+  )
   // Folding is a bulk writer too: with objectify off it is the only one, so a cap
   // enforced solely in the tool seam would never apply to it.
   prepared.store.gc(deps.config.store)
@@ -469,8 +467,13 @@ export function installFoldRunner(ctx: Context, deps: FoldRunnerDeps): () => voi
   })
 }
 
-/** Re-exported for tests: the text a fold would hand to the summariser. */
-export function foldDigestOf(prepared: { draft: Parameters<typeof renderFoldAggregate>[0]; startSeq?: number }): string {
-  const draft = prepared.draft as unknown as { entries: Parameters<typeof renderFoldAggregate>[0]; startSeq: number; endSeq: number }
-  return renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, 'blk_pending')
+/**
+ * Re-exported for tests: the text a fold would hand to the summariser.
+ *
+ * This is the seam that regressed: it used to return the deterministic
+ * directory, and every test asserted on that directory instead of on what the
+ * model actually reads.
+ */
+export function summaryTranscriptOf(source: FoldSource, draft: FoldDraft): string {
+  return buildSummaryTranscript(source, draft)
 }

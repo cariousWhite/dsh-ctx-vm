@@ -51,6 +51,12 @@ export interface FoldDraft {
   estimatedTokens: number
   /** Old Zone 1 checkpoints absorbed by this fold (replaced by one-line pointers). */
   absorbedLines: string[]
+  /**
+   * Bodies of the absorbed checkpoints. A summary is merged, never re-told: an
+   * LLM re-summarising an old summary is a game of telephone, and after three
+   * consolidations the facts are gone.
+   */
+  absorbedTexts: string[]
   /** Block ids of the absorbed checkpoints, for lineage. */
   absorbedBlockIds: string[]
   /** Agents named by the absorbed checkpoints; their state must survive. */
@@ -343,6 +349,7 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
   const consolidate = zone1Nodes.length > 0 && zone1Tokens > (options.consolidateTokens ?? Number.POSITIVE_INFINITY)
   const absorbedSeqs: number[] = []
   const absorbedLines: string[] = []
+  const absorbedTexts: string[] = []
   const absorbedBlockIds: string[] = []
   // Consolidation replaces an old checkpoint with a one-line pointer, so its
   // `standing state` line disappears unless it is lifted into the new one.
@@ -361,6 +368,9 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
       const folded = typeof fromSummary === 'string' && fromSummary.length > 0 ? fromSummary.replace(/^folded /, '').replace(/ messages?$/, '') : (/folded (\d+) message/.exec(text)?.[1] ?? '?')
       absorbedSeqs.push(node.seq)
       if (node.blockId !== undefined) absorbedBlockIds.push(node.blockId)
+      // Only a checkpoint that carries a structured summary is worth merging;
+      // a one-line pointer has nothing to contribute.
+      if (/\n## /.test(text)) absorbedTexts.push(text)
       for (const match of text.matchAll(/standing state \(auto\): agents=\[([^\]]*)\]/g)) {
         for (const name of (match[1] ?? '').split(',')) {
           const trimmed = name.trim()
@@ -468,6 +478,7 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
     mode,
     estimatedTokens,
     absorbedLines,
+    absorbedTexts,
     carriedAgents,
     absorbedBlockIds,
   }
@@ -484,7 +495,7 @@ export function materializeFold(
   source: FoldSource,
   draft: FoldDraft,
   archive: (event: ProjectEvent) => string,
-  options?: { summary?: string },
+  options?: { summary?: string; summaryUnavailable?: string },
 ): FoldPlan | undefined {
   const entries: Array<{ seq: number; turn: number; label: string; handle: string; bytes: number }> = []
   const objectHandles: string[] = []
@@ -514,7 +525,17 @@ export function materializeFold(
       ? [summary, '', ...(standing === undefined ? [] : [standing]), ...absorbed, ...renderFoldFooter(blockId)].join('\n')
       : draft.mode === 'index'
         ? fullIndex
-        : renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed, draft.carriedAgents)
+        : [
+            // A directory that could not be summarised must say so. Silently
+            // handing over a truncated view is how a model concludes that no
+            // procedure was ever established.
+            ...(options?.summaryUnavailable === undefined
+              ? []
+              : [
+                  `[ctx-vm] summary: unavailable (${options.summaryUnavailable}); deterministic directory only — verify procedures and decisions with ctx_recall({ id: "${blockId}" }) before acting`,
+                ]),
+            renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed, draft.carriedAgents),
+          ].join('\n')
   return {
     startSeq: draft.startSeq,
     endSeq: draft.endSeq,

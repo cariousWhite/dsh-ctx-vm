@@ -9,8 +9,6 @@
  * Deliberately *not* frozen: `dsh-compaction-effort-inherit` mutates
  * `options.reasoningEffort` in place for `purpose === 'compaction'`.
  */
-import type { ProjectEvent } from './project.ts'
-
 /** Inputs to {@link buildSidecarOptions}. */
 export interface SidecarInput {
   provider: string
@@ -54,8 +52,15 @@ export function buildSidecarOptions(input: SidecarInput): Record<string, unknown
   }
 }
 
-/** Default side-chain deadline: never block the user's next turn for longer. */
-export const SIDECAR_TIMEOUT_MS = 15_000
+/**
+ * Default side-chain deadline.
+ *
+ * The sidecar only ever runs from the idle hook, is bound to the caller's
+ * `signal`, and is aborted the moment the user speaks, so a longer deadline
+ * costs latency nobody waits for. 15s was tight enough that a real fold timed
+ * out mid-summary and fell back to the deterministic directory.
+ */
+export const SIDECAR_TIMEOUT_MS = 25_000
 
 /** One collected summary. */
 export interface SidecarResult {
@@ -156,37 +161,40 @@ export async function runSidecar(
   return text.length > 0 ? { ok: true, text } : { ok: false, text, reason: 'empty summary' }
 }
 
-/** Render the drafting instruction appended to the prefix. */
-export function sidecarInstruction(events: readonly ProjectEvent[]): string {
-  const index = events.map((event, position) => `${position + 1}. seq ${event.seq} ${event.type}`).join('\n')
-  return [
-    'Summarize the conversation above for future turns. Answer with strict JSON only:',
-    '{"goal_delta":string,"decisions":string[],"artifacts":[{"path":string,"symbol":string,"line":number}],"open_issues":string[]}',
-    'Rules: keep exact paths, symbols, constants and error codes; never invent; keep it under 600 tokens.',
-    'The messages you are summarizing:',
-    index,
-  ].join('\n')
-}
-
 /**
- * Instruction for the fold summary. Six fixed sections: the five event-shaped
- * ones plus `Standing State`, which is where durable facts live — named
- * subagents, background jobs, active overrides. That section exists because a
- * fold once dropped the name of a long-running reviewer agent, and the next turn
- * spawned a duplicate of it.
+ * Instruction for the fold summary.
+ *
+ * Five fixed sections, ordered by what it costs to lose them. The order is not
+ * chronological and not logical — it is by damage:
+ *
+ * 1. `Standing State` — a fold once dropped the name of a long-running reviewer
+ *    agent and the next turn spawned a duplicate of it.
+ * 2. `Procedures & Commands` — a fold once dropped "a `v*` tag publishes via
+ *    GitHub Actions; never run `npm publish` locally", and the next turn ran the
+ *    forbidden command and hit the account's 2FA. Procedures are the class of
+ *    knowledge that positional excerpts lose most often, because they are stated
+ *    in the middle of long messages and never repeated.
+ * 3. `Decisions & Constraints`, 4. `Open Work & Errors`, 5. `Files & Symbols` —
+ *    the last is recoverable from the archive footer, so it is cut first.
+ *
+ * Prohibitions are called out explicitly: a briefing that says only "use CI to
+ * publish" leaves the model free to invent the local command as well.
  */
 export function foldSummaryInstruction(): string {
   return [
-    'You are compressing the transcript below, which is about to leave the context window.',
-    'Write a briefing for the assistant that will continue this work. Use exactly these six sections, in this order:',
-    '## Standing State — facts that stay true across turns: named subagents and what each one is for, background jobs, listening ports, long-running processes, and active overrides such as "the host compactor is off" or "the running build predates the source change". Write "none" when nothing is standing.',
-    '## Constraints & Rejections — rules the user set, and options that were tried and rejected (say why).',
-    '## Decisions — what was chosen, with the exact names, constants and paths.',
-    '## Files & Symbols — every file path, function and type that matters, one per line.',
-    '## Errors & Fixes — what broke, the exact error text or code, and what fixed it.',
-    '## Open Work — what is unfinished or next.',
-    'Rules: be terse; keep exact identifiers verbatim (paths, symbols, numbers, error codes); never invent; no preamble;',
-    'if a section is empty write "none". Be brief: aim for 300-500 tokens and never exceed 600;',
+    'You are compressing a transcript that is about to leave the context window.',
+    'Write a briefing for the assistant who continues this work, so it can act without re-reading the originals.',
+    'Use exactly these five sections, in this order, with these exact titles:',
+    '## Standing State — facts that stay true across turns: named subagents and what each is for, background jobs, ports, running processes, and environment or account overrides (for example "the host compactor is off", "the npm account has 2FA enabled", "the running build predates the source change"). Write "none" when nothing stands.',
+    '## Procedures & Commands — how to build, test, release, deploy or migrate: the commands themselves, copied verbatim, with the trigger that selects them (a tag, a script, a config file). If the transcript forbids an action, record the prohibition here with its reason: a forbidden command matters as much as an allowed one.',
+    '## Decisions & Constraints — what was chosen, with the exact names, constants and paths, and which options were rejected and why.',
+    '## Open Work & Errors — what is unfinished, and what broke: the exact error text or code, and the fix if one was found.',
+    '## Files & Symbols — every path, function, type, config key or workflow file that matters, one per line.',
+    'Rules:',
+    '- Copy identifiers verbatim: paths, commands, flags, versions, error codes, config keys. Never translate or paraphrase them.',
+    '- Never invent. If the transcript does not say it, it does not belong in the briefing.',
+    '- Keep negatives and prohibitions as written; do not soften them into advice.',
+    '- Be terse: aim for 400-700 tokens and never exceed 900. No preamble, no closing remarks.',
     '',
     'Transcript:',
   ].join('\n')
@@ -199,7 +207,7 @@ export const FOLD_SUMMARY_INSTRUCTION = foldSummaryInstruction()
 export interface FoldSummaryInput {
   provider: string
   model: string
-  /** Deterministic per-turn digest of the range about to be folded. */
+  /** Real transcript of the range being folded, built by `buildSummaryTranscript`. */
   digest: string
   maxTokens: number
   sessionId?: string
@@ -210,9 +218,11 @@ export interface FoldSummaryInput {
 /**
  * Build the summary request for a heavy fold.
  *
- * The digest — not the live conversation — is the input on purpose: replaying a
- * 500k prefix would defeat the point of folding it, while the digest already
- * carries every turn's intent, conclusion, files and errors.
+ * The input is a transcript of the folded range, not the live conversation:
+ * replaying a 500k prefix would defeat the point of folding it. It is also not
+ * the deterministic directory — that directory is already cut to the first and
+ * last hundred characters of each message, which is exactly how the procedure
+ * "a `v*` tag publishes via CI" disappeared before any model could read it.
  */
 export function buildFoldSummaryOptions(input: FoldSummaryInput): Record<string, unknown> {
   return {

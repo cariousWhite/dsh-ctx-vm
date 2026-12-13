@@ -165,13 +165,43 @@ test('an existing object card is reused instead of being nested again', () => {
   }
 })
 
-test('a heavy fold uses the llm summary when it is affordable', async () => {
-  // The cost estimate now charges the real summary budget (2000 × 3) instead of
-  // a hard-coded 600 × 3, so "affordable" needs a longer expected remaining run.
-  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 5000 } })
+/**
+ * A fold whose prose carries a procedure stated in the *middle* of a long
+ * message. This is the shape that broke: the deterministic directory keeps only
+ * the first 80 and last 120 characters, so a summary fed that directory cannot
+ * know how the project is released.
+ */
+function proseScenario() {
+  const filler = 'the build is deterministic and the digests are stable\n'.repeat(30)
+  const procedure = [
+    'Release is automated.',
+    filler,
+    'A v* tag publishes through .github/workflows/publish.yml with OIDC.',
+    'Never run npm publish locally: the account has 2FA and it fails with EOTP.',
+    filler,
+    'That is the whole procedure.',
+  ].join('\n')
+  return [
+    system(0, 'sys'),
+    user(1, 'how do we release this?'),
+    assistant(2, 1, [{ type: 'text', text: procedure }]),
+    user(3, 'ok'),
+    assistant(4, 2, [{ type: 'text', text: 'noted' }]),
+    user(5, 'carry on'),
+    assistant(6, 3, [{ type: 'text', text: 'sure' }]),
+    user(7, 'next'),
+    assistant(8, 4, [{ type: 'text', text: 'done' }]),
+    user(9, 'the live question'),
+  ]
+}
+
+test('a fold carrying prose asks the model for a summary, and the model reads the real text', async () => {
+  const h = harness(proseScenario(), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 5_000 } })
+  let seen = ''
   const llm = {
-    async *stream() {
-      yield { type: 'text-delta', text: '## Constraints & Rejections\n- none\n## Decisions\n- keep the deterministic directory\n## Files & Symbols\n- src/core/fold.ts\n## Errors & Fixes\n- none\n## Open Work\n- wire merge' }
+    async *stream(options) {
+      seen = options.messages[0].content[0].text
+      yield { type: 'text-delta', text: '## Procedures & Commands\n- `v*` tag → .github/workflows/publish.yml\n- never `npm publish` locally (2FA)' }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }
@@ -181,20 +211,21 @@ test('a heavy fold uses the llm summary when it is affordable', async () => {
     const plan = await foldOnceAsync({ ...h.deps, llm }, session)
     assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
     assert.equal(plan.summarised, true)
-    assert.match(plan.text, /## Constraints & Rejections/)
-    assert.match(plan.text, /ctx_recall\(\{ id: "blk_[0-9a-f]{16}" \}\)/)
+    assert.match(plan.text, /## Procedures & Commands/)
+    // The regression in one line: the procedure must reach the model, and it
+    // sits ~1.5k characters into the message, far past any positional excerpt.
+    assert.match(seen, /publish\.yml/, 'the transcript handed to the model carries the workflow file')
+    assert.match(seen, /EOTP/, 'the prohibition reaches the model too')
     const stats = h.registry.get('s1').stats()
     assert.equal(stats['folds_summarised'], 1)
-    assert.ok((stats['fold_sidecar_tokens_est'] ?? 0) > 0)
+    assert.equal(stats['folds_summary_too_expensive'] ?? 0, 0, 'cost never vetoes a summary now')
   } finally {
     h.cleanup()
   }
 })
 
-test('a failed summary falls back to the deterministic directory', async () => {
-  // The cost estimate now charges a fixed expected output, so the sidecar stays
-  // affordable on this fixture without tuning a cap that no longer exists.
-  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 400 } })
+test('a failed summary falls back to the directory and says so in the checkpoint', async () => {
+  const h = harness(proseScenario(), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 5_000 } })
   const llm = {
     async *stream() {
       yield { type: 'finish', reason: { kind: 'error' } }
@@ -207,7 +238,33 @@ test('a failed summary falls back to the deterministic directory', async () => {
     assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
     assert.equal(plan.summarised, false)
     assert.match(plan.text, /- t\d+:/)
+    // A truncated view must announce itself, or the next turn concludes that no
+    // procedure was ever established.
+    assert.match(plan.text, /summary: unavailable \(error\)/)
+    assert.match(plan.text, /ctx_recall\(\{ id: "blk_[0-9a-f]{16}" \}\)/)
     assert.equal(h.registry.get('s1').stats()['folds_summary_fallback'], 1)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a fold of tool output alone never pays for a summary', async () => {
+  // The directory plus the object cards already cover this losslessly.
+  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 5_000 } })
+  let called = false
+  const llm = {
+    async *stream() {
+      called = true
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  try {
+    const session = h.session
+    session.requestContext = () => ({ provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 })
+    const plan = await foldOnceAsync({ ...h.deps, llm }, session)
+    assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
+    assert.equal(called, false, 'no request is made for a fold with under 2 KB of prose')
+    assert.equal(h.registry.get('s1').stats()['folds_summary_skipped_small'], 1)
   } finally {
     h.cleanup()
   }
