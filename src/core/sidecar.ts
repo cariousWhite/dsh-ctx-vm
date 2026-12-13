@@ -67,6 +67,8 @@ export interface SidecarResult {
   ok: boolean
   text: string
   reason?: string
+  /** True when the model was cut off by the output cap rather than finishing. */
+  truncated?: boolean
 }
 
 /**
@@ -136,6 +138,13 @@ export async function runSidecar(
       }
       text += chunkText(step.value)
       const failure = finishFailure(step.value)
+      if (failure === 'max-tokens' && text.trim().length >= 120) {
+        // The answer was cut off mid-sentence, but everything before the cut is
+        // real: a truncated briefing still names paths and commands, and
+        // discarding it costs a full archive of usable context. Take it and say
+        // so, rather than falling back to a bare directory.
+        return { ok: true, text, reason: 'max-tokens', truncated: true }
+      }
       if (failure !== undefined) return { ok: false, text, reason: failure }
     }
   } catch (error) {

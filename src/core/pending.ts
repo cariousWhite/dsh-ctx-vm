@@ -26,6 +26,8 @@ export interface PendingFold {
   draft: FoldDraft
   state: PendingState
   summary?: string
+  /** True when the model hit the output cap before finishing the briefing. */
+  truncated?: boolean
   reason?: string
   /** Token-equivalent cost, booked when the sidecar answered, not when committed. */
   costTokens: number
@@ -82,8 +84,9 @@ export function hasPending(sessionId: string): boolean {
 }
 
 /** Mark the briefing ready to commit. */
-export function finishPending(entry: PendingFold, summary: string, costTokens: number): void {
+export function finishPending(entry: PendingFold, summary: string, costTokens: number, truncated = false): void {
   entry.summary = summary
+  entry.truncated = truncated
   entry.costTokens = costTokens
   entry.state = 'ready'
   entry.settle()

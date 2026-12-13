@@ -83,8 +83,8 @@ export interface FoldPlan {
   absorbedBlockIds: string[]
   /** True when the body came from the LLM summary rather than the directory. */
   summarised?: boolean
-  /** One-line label for the fold notice; carries the summary outcome. */
-  label: string
+  /** One-line description of what the body holds; folded into the notice label. */
+  summaryLabel: string
 }
 
 /** Structural read side a fold caller needs. */
@@ -498,7 +498,7 @@ export function materializeFold(
   source: FoldSource,
   draft: FoldDraft,
   archive: (event: ProjectEvent) => string,
-  options?: { summary?: string; summaryUnavailable?: string },
+  options?: { summary?: string; summaryUnavailable?: string; summaryTruncated?: boolean },
 ): FoldPlan | undefined {
   const entries: Array<{ seq: number; turn: number; label: string; handle: string; bytes: number }> = []
   const objectHandles: string[] = []
@@ -544,12 +544,14 @@ export function materializeFold(
           ].join('\n')
   // The notice above the checkpoint is the only place a user can see what the
   // fold did, and whether the briefing they are relying on actually exists.
-  const label =
+  const summaryLabel =
     summary.length > 0
-      ? `folded ${draft.nodeCount} messages (AI briefing)`
+      ? options?.summaryTruncated === true
+        ? 'AI 摘要（截断）'
+        : 'AI 摘要'
       : options?.summaryUnavailable === undefined
-        ? `folded ${draft.nodeCount} messages`
-        : `folded ${draft.nodeCount} messages — briefing failed (${options.summaryUnavailable}); retry with ctx_recall({ retry: "summary" })`
+        ? '目录'
+        : `目录（摘要失败：${options.summaryUnavailable}）`
   return {
     startSeq: draft.startSeq,
     endSeq: draft.endSeq,
@@ -564,7 +566,7 @@ export function materializeFold(
     objectHandles,
     absorbedBlockIds: [...draft.absorbedBlockIds],
     summarised: summary.length > 0,
-    label,
+    summaryLabel,
   }
 }
 
@@ -611,6 +613,7 @@ export function commitFold(
   plan: FoldPlan,
   baseline: FoldBaseline,
   signal?: { readonly aborted: boolean },
+  label?: string,
 ): FoldCommitResult {
   if (signal?.aborted === true) return { applied: false, reason: 'aborted' }
   const nodes = session.surface.nodes
@@ -641,7 +644,7 @@ export function commitFold(
       id: `ctxvm-${shortHandle(sha256Hex(plan.text), 16)}`,
       role: 'user',
       content: [{ type: 'text', text: plan.text }],
-      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: plan.label, blockId: plan.blockId },
+      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: label ?? plan.summaryLabel, blockId: plan.blockId },
     },
     {
       surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },

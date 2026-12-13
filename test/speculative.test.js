@@ -154,8 +154,37 @@ test('a failed briefing falls back to a directory checkpoint and offers a retry'
     assert.ok(plan !== undefined)
     assert.equal(plan.summarised, false)
     assert.match(plan.text, /summary: unavailable \(timeout\)/)
-    assert.match(plan.label, /briefing failed/)
-    assert.match(plan.label, /retry/)
+    assert.match(plan.summaryLabel, /摘要失败/)
+    assert.match(plan.summaryLabel, /timeout/)
+    // The notice is the only thing a user sees, so it must say what happened:
+    // which fold this was and what it did to the prompt.
+    const checkpoint = h.session.all.at(-1)
+    assert.match(checkpoint.data.source.summary, /折页 #1/)
+    assert.match(checkpoint.data.source.summary, /条消息/)
+    assert.match(checkpoint.data.source.summary, /-\d+%/)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('a briefing cut off by the output cap is kept, not thrown away', async () => {
+  resetPending()
+  const llm = {
+    async *stream() {
+      yield { type: 'text-delta', text: '## Procedures\n- `v*` tag publishes through .github/workflows/publish.yml, and the resumed text keeps every command it managed to write before the cap hit it' }
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    },
+  }
+  const h = harness(proseScenario())
+  try {
+    await startSpeculativeFold({ ...h.deps, llm }, h.session)
+    const entry = getPending('s1')
+    assert.equal(entry?.state, 'ready', 'a truncated answer is still an answer')
+    assert.equal(entry?.truncated, true)
+    const plan = await consumePendingFold(h.deps, h.session, undefined)
+    assert.equal(plan?.summarised, true)
+    assert.match(String(plan?.summaryLabel), /截断/)
   } finally {
     resetPending()
     h.cleanup()

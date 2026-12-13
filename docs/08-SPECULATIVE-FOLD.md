@@ -55,8 +55,19 @@ running --finish--> ready --commit--> (移除)
 | 位置 | 内容 |
 |---|---|
 | checkpoint 正文顶部 | `[ctx-vm] summary: unavailable (<原因>)`（给模型看） |
-| checkpoint 展示标签 | `folded N messages — briefing failed (<原因>); retry with ctx_recall({ retry: "summary" })`（**给用户看，零 token**） |
+| checkpoint 展示标签 | `折页 #20: 327 条消息, 上下文 248k → 137k (-45%), 目录（摘要失败：max-tokens）`（**给用户看，零 token**） |
 | 重试 | `ctx_recall({ retry: "summary" })` 排队，下一个空闲窗口执行 |
+
+标签的四种形态：
+
+| 形态 | 含义 |
+|---|---|
+| `…, AI 摘要` | 简报完整 |
+| `…, AI 摘要（截断）` | 模型撞到输出上限，但已写出的部分保留（≥120 字符才收） |
+| `…, 目录（摘要失败：<原因>）` | 完全没拿到简报，正文是可检索目录 |
+| `…, 目录` | 本次折页不值得写简报（`folds_summary_too_expensive`） |
+
+用户靠这一行区分「ctx-vm 折了」和「别的插件让上下文变小了」：**只要有折页，就一定有一行带编号和缩比的提示。**
 
 重试**不在轮内改 surface**：它在空闲窗口重新写简报，然后让那条 checkpoint 节点自己替换自己（`replace(seq, seq)`，节点数不变）。
 

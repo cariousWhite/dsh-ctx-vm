@@ -276,6 +276,12 @@ function prepare(
 }
 
 /** Commit one materialised plan and book its effect. */
+function formatTokens(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+  if (value >= 1_000) return `${Math.round(value / 1_000)}k`
+  return String(Math.round(value))
+}
+
 function applyPlan(
   deps: FoldRunnerDeps,
   session: FoldableSession,
@@ -294,7 +300,15 @@ function applyPlan(
     ...plan.absorbedBlockIds.map((id) => ({ kind: 'block' as const, value: id })),
   ]
 
-  const result = commitFold(session, plan, baseline, signal)
+  // The notice is the only place a user can tell "ctx-vm folded" apart from
+  // "something else shrank my context", so it states the fold's index, how many
+  // messages went in, and what it did to the prompt.
+  const before = totalTokens
+  const after = Math.max(0, before - evaluation.savedTokensPerTurn)
+  const foldIndex = Number(store.stats()['folds_applied'] ?? 0) + 1
+  const percent = before > 0 ? Math.max(0, Math.round((1 - after / before) * 100)) : 0
+  const label = `折页 #${foldIndex}: ${plan.nodeCount} 条消息, 上下文 ${formatTokens(before)} → ${formatTokens(after)} (-${percent}%), ${plan.summaryLabel}`
+  const result = commitFold(session, plan, baseline, signal, label)
   if (!result.applied) {
     store.bumpStat('folds_refused')
     deps.log.debug(`fold refused: ${result.reason ?? 'unknown'}`)
@@ -399,6 +413,7 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
 
   let summary: string | undefined
   let summaryUnavailable: string | undefined
+  let summaryTruncated = false
   let costTokens = 0
   // A briefing that failed during the turn already spent its money and reported
   // why; asking again in the same turn would only pay twice for the same answer.
@@ -434,6 +449,7 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
       })
       const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
       const text = result.ok ? result.text.trim() : ''
+      summaryTruncated = result.truncated === true
       if (text.length === 0) {
         summaryUnavailable = result.reason ?? 'empty'
         prepared.store.bumpStat('folds_summary_fallback')
@@ -466,7 +482,11 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
     session,
     prepared.draft,
     (event) => archiveEvent(prepared.store, event),
-    summary === undefined ? (summaryUnavailable === undefined ? undefined : { summaryUnavailable }) : { summary },
+    summary === undefined
+      ? summaryUnavailable === undefined
+        ? undefined
+        : { summaryUnavailable }
+      : { summary, ...(summaryTruncated ? { summaryTruncated: true } : {}) },
   )
   // Folding is a bulk writer too: with objectify off it is the only one, so a cap
   // enforced solely in the tool seam would never apply to it.
@@ -571,7 +591,7 @@ export async function startSpeculativeFold(deps: FoldRunnerDeps, session: Foldab
     // The money is gone the moment the answer arrives, so book it here and not
     // at commit time — otherwise discarded briefings vanish from the ledger.
     prepared.store.bumpStat('fold_sidecar_tokens_est', costTokens)
-    finishPending(entry, summary, costTokens)
+    finishPending(entry, summary, costTokens, result.truncated === true)
     deps.log.debug(`speculative briefing ready: ${summary.length} chars`)
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'speculative fold failed'
@@ -597,7 +617,10 @@ function commitPendingFold(
   const id = String(session.id)
   const store = deps.registry.get(id)
   const tracker = deps.trackers.get(id)
-  const plan = materializeFold(session, entry.draft, (event) => archiveEvent(store, event), { summary: entry.summary ?? '' })
+  const plan = materializeFold(session, entry.draft, (event) => archiveEvent(store, event), {
+    summary: entry.summary ?? '',
+    ...(entry.truncated === true ? { summaryTruncated: true } : {}),
+  })
   if (plan === undefined) {
     store.bumpStat('folds_skipped_archive')
     store.bumpStat('fold_speculation_discarded')
@@ -736,7 +759,12 @@ async function retryBriefing(deps: FoldRunnerDeps, session: FoldableSession, sig
       id: `ctxvm-retry-${target.blockId}`,
       role: 'user',
       content: [{ type: 'text', text: body }],
-      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: `briefing restored (${target.draft.nodeCount} messages)`, blockId: target.blockId },
+      source: {
+        kind: 'ctxvm-checkpoint',
+        form: 'notice',
+        summary: `摘要已补全（${target.draft.nodeCount} 条消息${result.truncated === true ? '，截断' : ''}）`,
+        blockId: target.blockId,
+      },
     },
     { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] },
   )
