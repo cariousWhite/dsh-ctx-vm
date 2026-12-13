@@ -105,11 +105,11 @@ test('a small batch is declined by the economy gate instead of being folded ever
 test('a large batch is folded, frozen as a T1 block and cited by its checkpoint', () => {
   // The production default hoards 20k-token batches (DeepSeek 50:1); this test
   // lowers the floor so a 1.6k-token result is enough to exercise the path.
-  const h = harness(bigScenario(), { cadoc: { minBatchTokens: 1_000 } })
+  const h = harness(bigScenario(), { cadoc: { minBatchTokens: 1_000, foldCostTokens: 0 } })
   try {
     h.trackers.get('s1').observe(0, 'assistant/message', 'x', { inputTokens: 100, cacheReadTokens: 900, outputTokens: 50 }, 128_000)
     const plan = foldOnce(h.deps, h.session)
-    assert.ok(plan !== undefined, 'a 8 KB tool result must be worth folding')
+    assert.ok(plan !== undefined, 'a 8 KB tool result must be worth folding once the floor and the fold cost are lowered')
 
     const store = h.registry.get('s1')
     assert.equal(store.countObjects(), plan.nodeCount, 'every folded event is archived')

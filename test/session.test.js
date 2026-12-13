@@ -81,7 +81,7 @@ function pairingBalanced(messages) {
 }
 
 test('a fold on a real session collapses the surface and keeps deriveMessages valid', () => {
-  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000 } })
+  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000, foldCostTokens: 0 } })
   const session = conversation('line of output\n'.repeat(400))
   try {
     h.trackers.get('sess-real').observe(0, 'assistant/message', 'x', { inputTokens: 900, cacheReadTokens: 100, outputTokens: 40 }, 128_000)
@@ -91,7 +91,7 @@ test('a fold on a real session collapses the surface and keeps deriveMessages va
     assert.equal(pairingBalanced(before), true, 'the fixture itself must be well formed')
 
     const plan = foldOnce(h.deps, session)
-    assert.ok(plan !== undefined, 'a 6 KB tool result must be worth folding')
+    assert.ok(plan !== undefined, 'a 6 KB tool result must be worth folding once the floor and the fold cost are lowered')
 
     const after = session.deriveMessages()
     assert.ok(after.length < before.length, 'the fold removes messages from the derived history')
@@ -108,7 +108,7 @@ test('a fold on a real session collapses the surface and keeps deriveMessages va
 })
 
 test('the checkpoint carries its block id and the archive can expand it back', () => {
-  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000 } })
+  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000, foldCostTokens: 0 } })
   const session = conversation('line of output\n'.repeat(400))
   try {
     h.trackers.get('sess-real').observe(0, 'assistant/message', 'x', { inputTokens: 900, cacheReadTokens: 100, outputTokens: 40 }, 128_000)
@@ -139,7 +139,7 @@ test('the whole log replays through the strict restore path after a fold', () =>
   // only run when a log is replayed by `Session.create(id, seed)` — which is
   // exactly what a restart or a `subagent_fork` does. If our checkpoint could
   // not survive that, the session would be unreadable after a restart.
-  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000 } })
+  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000, foldCostTokens: 0 } })
   const session = conversation('line of output\n'.repeat(400))
   try {
     h.trackers.get('sess-real').observe(0, 'assistant/message', 'x', { inputTokens: 900, cacheReadTokens: 100, outputTokens: 40 }, 128_000)
@@ -159,7 +159,7 @@ test('the whole log replays through the strict restore path after a fold', () =>
 })
 
 test('a second idle after a fold cannot re-trigger the anti-rot ceiling', () => {
-  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000 } })
+  const h = harness({ fold: { apply: true }, cadoc: { minBatchTokens: 1_000, foldCostTokens: 0 } })
   const session = conversation('line of output\n'.repeat(400))
   try {
     const tracker = h.trackers.get('sess-real')
