@@ -426,6 +426,11 @@ function applyPlan(
   // copies model-only on purpose ("a landed replacement would erase
   // conversation the user already saw"), so the checkpoint itself never reaches
   // the human transcript. This event is the only thing a user can see.
+  //
+  // `summary` is what makes it *readable*: the client renders a `notice` form as
+  // one compact line only when `source.summary` is a non-empty string, and falls
+  // back to an opaque JSON panel otherwise. `kind` becomes the producer label in
+  // that row, so it stays short.
   try {
     session.append(
       'user/message',
@@ -433,7 +438,7 @@ function applyPlan(
         id: `ctxvm-fold-${plan.blockId.slice(4, 20)}`,
         role: 'user',
         content: [{ type: 'text', text: `[ctx-vm] ${label}；原文 ctx_recall({ id: "${plan.blockId}" })` }],
-        source: { kind: 'ctxvm-fold-notice', form: 'notice', blockId: plan.blockId },
+        source: { kind: 'ctx-vm', form: 'notice', summary: label, blockId: plan.blockId },
       },
       { surfaceOp: 'append' },
     )

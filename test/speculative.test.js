@@ -238,13 +238,18 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     assert.match(committed.data.source.summary, /折页 #1/)
     // The receipt is the last thing in the log, where a reader will see it.
     const receipt = h.session.all.at(-1)
-    assert.equal(receipt.data.source.kind, 'ctxvm-fold-notice')
+    assert.equal(receipt.data.source.kind, 'ctx-vm')
     assert.equal(receipt.data.source.blockId, committed.data.source.blockId)
     assert.match(receipt.data.content[0].text, /折页 #1/)
     // DSH keeps replacement copies model-only, so an append receipt is the one
     // event that reaches the human transcript. Without this marker it is
     // invisible to the user, which is exactly what happened once already.
     assert.equal(receipt.surfaceOp, 'append')
+    // The client renders a `notice` form as one compact row only when the source
+    // carries a non-empty summary; without it the same event degrades into an
+    // opaque JSON panel.
+    assert.match(receipt.data.source.summary, /折页 #1/)
+    assert.equal(receipt.data.source.form, 'notice')
   } finally {
     resetPending()
     h.cleanup()
