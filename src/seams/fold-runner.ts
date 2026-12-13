@@ -44,7 +44,7 @@ export interface FoldableSession {
   readonly surface: { readonly nodes: readonly number[]; readonly contentGeneration?: number }
   eventAt(seq: number): ProjectEvent | undefined
   requestContext?(): { readonly contextWindow?: number; readonly provider?: string; readonly model?: string } | undefined
-  append(type: string, data: unknown, meta: unknown): unknown
+  append(type: string, data: unknown, meta?: unknown): unknown
 }
 
 /** LLM handle used for the optional side-chain summary. */
@@ -416,32 +416,25 @@ function applyPlan(
   if (plan.mode === 'aggregate') store.bumpStat('folds_aggregate_mode')
   if (plan.summarised === true) store.bumpStat('folds_summarised')
 
-  // The checkpoint rewrites the *middle* of the transcript, which is the one
-  // place nobody is looking. Without a receipt at the end, a user cannot tell a
-  // fold from the plugin silently eating history, and a model reading the log
-  // later sees a summary it did not ask for. One line, appended last, is the
-  // whole difference.
+  // The receipt is a *command* row, the same shape `/backup` produces: the
+  // client pairs `command/run` with `command/done` by commandId and renders one
+  // line with the outcome text. Three properties matter:
   //
-  // `surfaceOp: 'append'` is what makes it visible: DSH keeps replacement
-  // copies model-only on purpose ("a landed replacement would erase
-  // conversation the user already saw"), so the checkpoint itself never reaches
-  // the human transcript. This event is the only thing a user can see.
-  //
-  // `summary` is what makes it *readable*: the client renders a `notice` form as
-  // one compact line only when `source.summary` is a non-empty string, and falls
-  // back to an opaque JSON panel otherwise. `kind` becomes the producer label in
-  // that row, so it stays short.
+  // - it is visible: the checkpoint replaces a mid-transcript range and DSH
+  //   keeps replacement copies model-only ("a landed replacement would erase
+  //   conversation the user already saw"), so nothing else in a fold is shown;
+  // - it is free: command events are log-only, never surface events, so the
+  //   receipt costs zero context tokens instead of a user message's ~30;
+  // - it is honest: a `user/message` receipt would claim the user said it, and
+  //   the client would file it under "上下文注入" with a JSON body.
+  const receiptId = `ctxvm-${plan.blockId.slice(4, 20)}`
   try {
-    session.append(
-      'user/message',
-      {
-        id: `ctxvm-fold-${plan.blockId.slice(4, 20)}`,
-        role: 'user',
-        content: [{ type: 'text', text: `[ctx-vm] ${label}；原文 ctx_recall({ id: "${plan.blockId}" })` }],
-        source: { kind: 'ctx-vm', form: 'notice', summary: label, blockId: plan.blockId },
-      },
-      { surfaceOp: 'append' },
-    )
+    session.append('command/run', { commandId: receiptId, name: 'ctx-fold', source: { kind: 'user' } })
+    session.append('command/done', {
+      commandId: receiptId,
+      kind: 'success',
+      text: `${label}；原文 ctx_recall({ id: "${plan.blockId}" })`,
+    })
   } catch (error) {
     // A receipt must never cost a fold: the checkpoint is the substance.
     deps.log.debug(`fold receipt skipped: ${error instanceof Error ? error.message : 'append failed'}`)

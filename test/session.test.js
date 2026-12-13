@@ -95,8 +95,9 @@ test('a fold on a real session collapses the surface and keeps deriveMessages va
 
     const after = session.deriveMessages()
     assert.ok(after.length < before.length, 'the fold removes messages from the derived history')
-    // One checkpoint replaces the range, and one receipt is appended after it.
-    assert.equal(after.length, before.length - plan.nodeCount + 2, 'a checkpoint replaces the range, a receipt appends')
+    // One checkpoint replaces the range. The receipt is a log-only command pair,
+    // so it never enters the model's derived history.
+    assert.equal(after.length, before.length - plan.nodeCount + 1, 'exactly one checkpoint replaces the range')
     assert.equal(pairingBalanced(after), true, 'no tool call may be orphaned by the fold')
 
     const checkpoint = after.find((message) => message.source?.kind === 'ctxvm-checkpoint')

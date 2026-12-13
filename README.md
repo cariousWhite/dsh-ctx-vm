@@ -117,17 +117,17 @@ Zone 3  受保护尾区（最近 N 轮 ∪ 保底 token）            永不折�
 
 返回内容包含：区间、节点数、模式、上下文变化与百分比、摘要成本、以及被拒绝时**具体卡在哪一条**（附差额）。调试、演示、复现问题都用它。
 
-### 6.2 折页回执（输入框下方的状态行）
+### 6.2 折页回执
 
-折页改写的是对话中段，谁也不会盯着那里看；只靠 transcript 的话，用户要等下一轮才「发现」折页发生过。
+折页改写的是对话中段，谁也不会盯着那里看。checkpoint 本身也帮不上忙：DSH 的 surface 层刻意让「替换副本」只对模型可见（*a landed replacement would erase conversation the user already saw*），所以它在人类转录里根本不存在。
 
-插件在 DSH 的 `conversation.composer.dock`（输入框卡片下方的常驻行，与系统自带的 `activity` / `usage` 同列）注册一格，显示最近一次折页：
+回执因此走**命令通道**，和 `/backup` 同一种行：
 
 ```
-ctx-vm  折页 #20: 350 条消息, 上下文 215k → 97k (-55%), AI 摘要
+/ctx-fold  折页 #22: 39 条消息, 上下文 146k → 129k (-12%), AI 摘要；原文 ctx_recall({ id: "blk_..." })
 ```
 
-文案不是客户端猜的，来自 Host 写在每条 checkpoint 消息上的 `source.summary`，因此与 `ctx_recall({ status: true })` 的读数永远一致。
+实现是 `command/run` + `command/done` 一对日志事件，客户端按 `commandId` 配对渲染。三个好处：可见；**零上下文成本**（log-only，不进模型视图）；不会伪装成用户说过的话（`user/message` 回执会被渲染成「上下文注入」面板）。
 
 ### 7. 卡片可读性：结构大纲、结构识别与误报抑制
 

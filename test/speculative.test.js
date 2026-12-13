@@ -236,20 +236,19 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     assert.equal(h.registry.get('s1').stats()['folds_applied'], 1)
     const committed = h.session.all.findLast((event) => event.data?.source?.kind === 'ctxvm-checkpoint')
     assert.match(committed.data.source.summary, /折页 #1/)
-    // The receipt is the last thing in the log, where a reader will see it.
-    const receipt = h.session.all.at(-1)
-    assert.equal(receipt.data.source.kind, 'ctx-vm')
-    assert.equal(receipt.data.source.blockId, committed.data.source.blockId)
-    assert.match(receipt.data.content[0].text, /折页 #1/)
-    // DSH keeps replacement copies model-only, so an append receipt is the one
-    // event that reaches the human transcript. Without this marker it is
-    // invisible to the user, which is exactly what happened once already.
-    assert.equal(receipt.surfaceOp, 'append')
-    // The client renders a `notice` form as one compact row only when the source
-    // carries a non-empty summary; without it the same event degrades into an
-    // opaque JSON panel.
-    assert.match(receipt.data.source.summary, /折页 #1/)
-    assert.equal(receipt.data.source.form, 'notice')
+    // The receipt is the `/backup` shape: a `command/run` + `command/done` pair
+    // the client pairs by commandId into one visible line. Both are log-only, so
+    // they must never carry a surfaceOp — that marker is what made an earlier
+    // attempt either invisible or an "上下文注入" panel.
+    const done = h.session.all.at(-1)
+    const run = h.session.all.at(-2)
+    assert.equal(done.type, 'command/done')
+    assert.equal(run.type, 'command/run')
+    assert.equal(run.data.commandId, done.data.commandId)
+    assert.equal(run.data.name, 'ctx-fold')
+    assert.equal(done.surfaceOp, undefined)
+    assert.match(done.data.text, /折页 #1/)
+    assert.match(done.data.text, new RegExp(committed.data.source.blockId))
   } finally {
     resetPending()
     h.cleanup()
