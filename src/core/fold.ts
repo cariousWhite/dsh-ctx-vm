@@ -85,6 +85,15 @@ export interface FoldPlan {
   summarised?: boolean
   /** One-line description of what the body holds; folded into the notice label. */
   summaryLabel: string
+  /**
+   * How the briefing was produced, as a closed set. A receipt reads this
+   * instead of parsing `summaryLabel`: the label is prose for a human, and
+   * prose that has to be parsed is prose that silently mislabels a fold the day
+   * someone rewords it.
+   */
+  summaryState: 'ai' | 'ai-truncated' | 'directory' | 'failed'
+  /** Why the briefing is missing, when `summaryState` is `failed`. */
+  summaryFailure?: string
 }
 
 /** Structural read side a fold caller needs. */
@@ -544,14 +553,22 @@ export function materializeFold(
           ].join('\n')
   // The notice above the checkpoint is the only place a user can see what the
   // fold did, and whether the briefing they are relying on actually exists.
-  const summaryLabel =
+  const summaryState: 'ai' | 'ai-truncated' | 'directory' | 'failed' =
     summary.length > 0
       ? options?.summaryTruncated === true
-        ? 'AI 摘要（截断）'
-        : 'AI 摘要'
+        ? 'ai-truncated'
+        : 'ai'
       : options?.summaryUnavailable === undefined
-        ? '目录'
-        : `目录（摘要失败：${options.summaryUnavailable}）`
+        ? 'directory'
+        : 'failed'
+  const summaryLabel =
+    summaryState === 'ai'
+      ? 'AI 摘要'
+      : summaryState === 'ai-truncated'
+        ? 'AI 摘要（截断）'
+        : summaryState === 'directory'
+          ? '目录'
+          : `目录（摘要失败：${options?.summaryUnavailable}）`
   return {
     startSeq: draft.startSeq,
     endSeq: draft.endSeq,
@@ -567,6 +584,10 @@ export function materializeFold(
     absorbedBlockIds: [...draft.absorbedBlockIds],
     summarised: summary.length > 0,
     summaryLabel,
+    summaryState,
+    ...(summaryState === 'failed' && options?.summaryUnavailable !== undefined
+      ? { summaryFailure: options.summaryUnavailable }
+      : {}),
   }
 }
 

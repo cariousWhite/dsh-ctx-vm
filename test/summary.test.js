@@ -226,3 +226,35 @@ test('a fold that could not be summarised says so in index mode too', () => {
   )
   assert.match(plan.text, /^\[ctx-vm\] summary: unavailable \(timeout\)/)
 })
+
+// A receipt states how the briefing went, and it must not infer that from the
+// prose label: four states, four different sentences, one closed set.
+test('the fold reports the briefing state as a closed set', () => {
+  const events = [user(1, 'q'), assistant(2, 'a')]
+  const draft = () => ({
+    startSeq: 1,
+    endSeq: 2,
+    shadowedSeqs: [1, 2],
+    nodeCount: 2,
+    groups: [1],
+    entries: [entry(1, 1, 'user'), entry(2, 1, 'assistant')],
+    mode: 'index',
+    estimatedTokens: 10,
+    absorbedLines: [],
+    absorbedTexts: [],
+    absorbedBlockIds: [],
+    carriedAgents: new Set(),
+  })
+  const cases = [
+    [{ summary: 'briefing' }, 'ai', undefined, 'AI 摘要'],
+    [{ summary: 'briefing', summaryTruncated: true }, 'ai-truncated', undefined, 'AI 摘要（截断）'],
+    [{}, 'directory', undefined, '目录'],
+    [{ summaryUnavailable: 'max-tokens' }, 'failed', 'max-tokens', '目录（摘要失败：max-tokens）'],
+  ]
+  for (const [options, state, failure, label] of cases) {
+    const plan = materializeFold(source(events), draft(), () => 'obj:0000000000000000', options)
+    assert.equal(plan.summaryState, state, `state for ${JSON.stringify(options)}`)
+    assert.equal(plan.summaryFailure, failure, `failure for ${JSON.stringify(options)}`)
+    assert.equal(plan.summaryLabel, label, `label for ${JSON.stringify(options)}`)
+  }
+})
