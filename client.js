@@ -53,84 +53,6 @@ window.__ModuleLoader__.load({
     const NS = 'ctx-vm'
     const PKG = 'dsh-ctx-vm'
 
-    /**
-     * The fold ledger, under the composer.
-     *
-     * `conversation.composer.dock` is DSH's own row for ambient lines — the
-     * shipped `activity` and `usage` cells live there. A fold rewrites the
-     * middle of the transcript, where nobody is looking, so the only useful
-     * place to report it is the place the user's eyes already are.
-     *
-     * The text is not invented here: the Host stamps every checkpoint message
-     * with `source.summary` (`折页 #20: 350 条消息, 上下文 215k → 97k (-55%), AI 摘要`),
-     * so this cell only has to find the newest one.
-     */
-    const FOLD_SOURCE = 'ctxvm-checkpoint'
-
-    /** Depth-first search for events carrying a ctx-vm checkpoint source. */
-    function checkpointEvents(value, depth = 0) {
-      if (value === null || typeof value !== 'object' || depth > 4) return []
-      if (Array.isArray(value)) {
-        const direct = value.filter((item) => {
-          if (item === null || typeof item !== 'object') return false
-          const source = item.source ?? (item.data === undefined ? undefined : item.data.source)
-          return source !== undefined && source !== null && source.kind === FOLD_SOURCE
-        })
-        if (direct.length > 0) return direct
-        const nested = []
-        for (const item of value.slice(0, 32)) nested.push(...checkpointEvents(item, depth + 1))
-        return nested
-      }
-      for (const key of ['events', 'messages', 'nodes', 'all', 'transcript', 'timeline']) {
-        if (value[key] === undefined) continue
-        const found = checkpointEvents(value[key], depth + 1)
-        if (found.length > 0) return found
-      }
-      return []
-    }
-
-    function FoldDock(props) {
-      const [, bump] = React.useState(0)
-      // A fold commits between turns and the transcript is re-read lazily, so
-      // without a tick of its own this line would only appear on the next
-      // message — exactly the complaint it exists to answer.
-      React.useEffect(() => {
-        const id = setInterval(() => bump((value) => value + 1), 3_000)
-        return () => clearInterval(id)
-      }, [])
-      let snapshot
-      try {
-        snapshot = typeof props.useSession === 'function' ? props.useSession() : undefined
-      } catch {
-        snapshot = undefined
-      }
-      const folds = checkpointEvents(snapshot)
-      if (folds.length === 0) return null
-      const latest = folds[folds.length - 1]
-      const source = latest.source ?? (latest.data === undefined ? undefined : latest.data.source) ?? {}
-      const label = typeof source.summary === 'string' && source.summary.length > 0 ? source.summary : '折页已执行'
-      return h(
-        'div',
-        {
-          title: '最近一次折页；原文仍可用 ctx_recall 逐字取回',
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            fontSize: '12px',
-            lineHeight: '18px',
-            color: 'var(--dsw-alias-label-secondary)',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-          },
-        },
-        h('span', { style: { opacity: 0.6 } }, 'ctx-vm'),
-        h('span', null, label),
-        folds.length > 1 ? h('span', { style: { opacity: 0.6 } }, `· 现存 ${folds.length} 个 checkpoint`) : null,
-      )
-    }
-
     const read = (value, path) => path.reduce((acc, key) => (acc === null || acc === undefined ? undefined : acc[key]), value)
 
     const style = {
@@ -428,9 +350,11 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register({ name: 'plugins.bundle.config', key: PKG }, BundleConfig),
         )
-        ctx.slots.inject('conversation.composer.dock', () =>
-          ctx.slots.register({ name: 'conversation.composer.dock', id: PKG, order: 3 }, FoldDock),
-        )
+        // No composer-dock cell: the slot renders its entries with empty props
+        // (`renderSlot('conversation.composer.dock', {})`), so a cell has no way
+        // to reach the transcript and would have to invent a client→host data
+        // channel of its own. The fold receipt is already a command row in the
+        // transcript, which needs none of that.
       },
     }
   },

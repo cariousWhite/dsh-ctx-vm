@@ -247,9 +247,9 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     assert.equal(run.data.commandId, done.data.commandId)
     assert.equal(run.data.name, 'ctx-fold')
     assert.equal(done.surfaceOp, undefined)
-    // One narrow row: fold index, message count, prompt change, and how the
-    // briefing went — in that order, with no prose and no block handle.
-    assert.match(done.data.text, /^折页 #1 · \d+ 条 · \S+→\S+ \(-\d+%\) · AI 摘要$/)
+    // One narrow row, in words: which fold, how many messages, the prompt
+    // change, and whether the briefing exists.
+    assert.match(done.data.text, /^第1次折页 · 本次折叠 \d+ 条 · \S+→\S+ \(-\d+%\) · AI 摘要成功$/)
     assert.doesNotMatch(done.data.text, /blk_/)
     // The checkpoint keeps the full description for the dock and for status.
     assert.match(committed.data.source.summary, /折页 #1: \d+ 条消息, 上下文/)

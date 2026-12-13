@@ -386,19 +386,19 @@ function applyPlan(
   const percent = before > 0 ? Math.max(0, Math.round((1 - after / before) * 100)) : 0
   const label = `折页 #${foldIndex}: ${plan.nodeCount} 条消息, 上下文 ${formatTokens(before)} → ${formatTokens(after)} (-${percent}%), ${plan.summaryLabel}`
   // The receipt is one line in a narrow column, and a long label is cut with an
-  // ellipsis — which eats exactly the part worth reading. Four facts, no prose:
-  // which fold, how many messages, what it did to the prompt, and how the
-  // briefing went. The last one is the user's only signal that a fold fell back
-  // to a directory and may be worth asking for again.
+  // ellipsis — which eats exactly the part worth reading. Four facts, in words
+  // rather than symbols: which fold, how many messages, what it did to the
+  // prompt, and whether the briefing exists. The last one is the user's only
+  // signal that a fold fell back to a directory and is worth asking for again.
   const summaryNote =
     plan.summaryState === 'ai'
-      ? 'AI 摘要'
+      ? 'AI 摘要成功'
       : plan.summaryState === 'ai-truncated'
-        ? 'AI 摘要·截断'
+        ? 'AI 摘要成功（截断）'
         : plan.summaryState === 'failed'
-          ? `仅目录·失败：${plan.summaryFailure ?? '未知'}`
-          : '仅目录·未生成'
-  const receipt = `折页 #${foldIndex} · ${plan.nodeCount} 条 · ${formatTokens(before)}→${formatTokens(after)} (-${percent}%) · ${summaryNote}`
+          ? `AI 摘要失败：${plan.summaryFailure ?? '未知'}`
+          : 'AI 摘要未生成'
+  const receipt = `第${foldIndex}次折页 · 本次折叠 ${plan.nodeCount} 条 · ${formatTokens(before)}→${formatTokens(after)} (-${percent}%) · ${summaryNote}`
   const result = commitFold(session, plan, baseline, signal, label)
   if (!result.applied) {
     store.bumpStat('folds_refused')

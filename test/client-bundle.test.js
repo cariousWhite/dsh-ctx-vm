@@ -65,26 +65,8 @@ test('the client half registers through a restricted context', () => {
   assert.deepEqual(registered, [
     'inject:plugins.bundle.config',
     'register:plugins.bundle.config:dsh-ctx-vm',
-    'inject:conversation.composer.dock',
-    'register:conversation.composer.dock:dsh-ctx-vm',
   ])
   // The optional service is asked for by name, not injected: `ctx.inject` does
   // not exist here, and reaching for it is what blanked every registration.
   assert.deepEqual(asked, ['configForms'])
-})
-
-test('the composer dock entry is a component, not a bare string', () => {
-  const module = loadBundle()
-  let component
-  module.apply({
-    get: () => undefined,
-    on: () => () => {},
-    provide: () => () => {},
-    effect: () => () => {},
-    slots: {
-      inject: (_key, callback) => callback(),
-      register: (spec, value) => { if (spec.name === 'conversation.composer.dock') component = value; return () => {} },
-    },
-  })
-  assert.equal(typeof component, 'function')
 })
