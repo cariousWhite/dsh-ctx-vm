@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildSummaryTranscript, clipAssistant, toolStub } from '../lib/core/transcript.js'
-import { capSummaryPriority, mergeSummarySections, parseSummarySections } from '../lib/core/checkpoint.js'
+import { atomicBlocks, capSummaryPriority, mergeSummarySections, parseSummarySections } from '../lib/core/checkpoint.js'
+import { materializeFold } from '../lib/core/fold.js'
 
 const append = (seq, type, data) => ({ type, seq, time: 0, data })
 const user = (seq, text) => append(seq, 'user/message', { id: `m${seq}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -64,8 +65,9 @@ test('the budget elides the oldest droppable blocks, never the newest ones', () 
     entries.push(entry(index * 2, 1, 'assistant', 2_000))
   }
   const text = buildSummaryTranscript(source(events), draft(entries), 2_000)
-  assert.match(text, /chars elided/)
+  assert.match(text, /elided/)
   assert.match(text, /block 11/, 'the newest block is always kept')
+  assert.ok(text.length <= 2_400, `the budget holds: ${text.length} chars`)
 })
 
 test('trimming drops whole sections in damage order: files first, procedures last', () => {
@@ -141,4 +143,86 @@ test('parsing maps the old titles onto the current five sections', () => {
   const sections = parseSummarySections('## Constraints & Rejections\n- a\n## Errors & Fixes\n- b\n## Open Work\n- c')
   assert.deepEqual(sections.get('Decisions & Constraints'), ['- a'])
   assert.deepEqual(sections.get('Open Work & Errors'), ['- b', '- c'])
+})
+
+test('parsing stops at the deterministic footer instead of swallowing it', () => {
+  // The footer is appended after the summary by materializeFold. Without a stop
+  // it lands in the last section, and every consolidation copies it again.
+  const body = [
+    '## Fractions: Procedures & Commands',
+    '- `npm version patch`',
+    '## Files & Symbols',
+    '- src/core/fold.ts',
+    'standing state (auto): agents=[agy-high]',
+    'full per-message index: ctx_recall({ id: "blk_0000" })',
+    '- earlier fold (seq 12, 30 msgs) →ctx_recall({ id: "blk_1111" })',
+  ].join('\n')
+  const sections = parseSummarySections(body)
+  const files = sections.get('Files & Symbols') ?? []
+  assert.deepEqual(files, ['- src/core/fold.ts'], 'no footer line leaks into a section')
+})
+
+test('a summary with no headings is truncated, never passed through', () => {
+  const essay = 'no headings here, just a wall of text. '.repeat(400)
+  const capped = capSummaryPriority(essay, 100)
+  assert.ok(capped.length < essay.length, 'the raw text is not allowed to stay over budget')
+  assert.match(capped, /no sections and was truncated/)
+})
+
+test('trimming never cuts a fenced block in half', () => {
+  const blocks = atomicBlocks(['- first', '```sh', 'npm version patch', 'git push --follow-tags', '```', '- last'])
+  assert.equal(blocks.length, 3)
+  assert.deepEqual(blocks[1], ['```sh', 'npm version patch', 'git push --follow-tags', '```'])
+})
+
+test('a newer checkpoint wins over an older one with the same key', () => {
+  // Same command, rewritten note: the key is the command, so only one survives,
+  // and it must be the newer wording.
+  const oldest = '## Procedures & Commands\n- deploy with `make release` (old note)'
+  const newer = '## Procedures & Commands\n- deploy with `make release` (new note)'
+  // `older` arrives oldest-first, as absorbed Zone 1 checkpoints do.
+  const merged = mergeSummarySections([oldest, newer], '', 2_000)
+  assert.match(merged, /new note/, 'the newer wording is the one that survives')
+  assert.doesNotMatch(merged, /old note/)
+})
+
+test('"none" placeholders never outlive a real entry', () => {
+  const merged = mergeSummarySections(['## Open Work & Errors\n- EOTP on a local publish'], '## Open Work & Errors\n- none', 2_000)
+  assert.doesNotMatch(merged, /^\s*-\s*none\s*$/m)
+  assert.match(merged, /EOTP/)
+})
+
+test('procedures accumulate under a cap instead of growing forever', () => {
+  const rounds = Array.from({ length: 30 }, (_value, index) => `## Procedures & Commands\n- step ${index} \`make release-${index}\``)
+  const merged = mergeSummarySections(rounds, '', 6_000)
+  const lines = merged.split('\n').filter((line) => line.startsWith('- step '))
+  assert.equal(lines.length, 20, 'the section is capped')
+  assert.match(merged, /release-29/, 'the newest entries are the ones kept')
+  assert.doesNotMatch(merged, /release-0\b/, 'the oldest are dropped')
+})
+
+test('a fold that could not be summarised says so in index mode too', () => {
+  // `index` mode keeps every message but only 64 characters of each, so it is
+  // not the complete view it looks like.
+  const events = [user(1, 'q'), assistant(2, 'a')]
+  const plan = materializeFold(
+    source(events),
+    {
+      startSeq: 1,
+      endSeq: 2,
+      shadowedSeqs: [1, 2],
+      nodeCount: 2,
+      groups: [1],
+      entries: [entry(1, 1, 'user'), entry(2, 1, 'assistant')],
+      mode: 'index',
+      estimatedTokens: 10,
+      absorbedLines: [],
+      absorbedTexts: [],
+      absorbedBlockIds: [],
+      carriedAgents: new Set(),
+    },
+    () => 'obj:0000000000000000',
+    { summaryUnavailable: 'timeout' },
+  )
+  assert.match(plan.text, /^\[ctx-vm\] summary: unavailable \(timeout\)/)
 })

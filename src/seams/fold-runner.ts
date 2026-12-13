@@ -12,7 +12,7 @@ import { Config } from '../config.ts'
 import type { StoreRegistry } from '../core/store.ts'
 import type { Logger } from '../log.ts'
 import type { TrackerRegistry } from '../state.ts'
-import { SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
+import { FOLD_SUMMARY_INSTRUCTION, SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens } from '../core/tokens.ts'
 import { buildSummaryTranscript } from '../core/transcript.ts'
 import { capSummaryPriority, mergeSummarySections } from '../core/checkpoint.ts'
@@ -108,10 +108,21 @@ interface Prepared {
   evaluation: ReturnType<typeof evaluateReplace>
   totalTokens: number
   tracker: ReturnType<TrackerRegistry['get']>
+  /** Built once, priced before the fold is allowed, reused by the caller. */
+  transcript?: string
+  willSummarise: boolean
+  /** Why no transcript was built, when the fold still had prose worth summarising. */
+  summarySkipReason?: 'small' | 'no-route'
 }
 
 /** Project and price a fold without side effects. */
-function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, overrides?: { tailTurns?: number; retainTokens?: number }): Prepared | undefined {
+function prepare(
+  deps: FoldRunnerDeps,
+  session: FoldableSession,
+  force = false,
+  overrides?: { tailTurns?: number; retainTokens?: number },
+  summarise = false,
+): Prepared | undefined {
   const store = deps.registry.get(String(session.id))
   const baseline = captureBaseline(session)
   const tracker = deps.trackers.get(String(session.id))
@@ -141,14 +152,43 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
   })
   if (draft === undefined) return undefined
 
+  const context = session.requestContext?.()
+  const llm = deps.getLlm?.() ?? deps.llm
+  const proseBytes = draft.entries.reduce(
+    (total, entry) => total + (entry.role === 'user' || entry.role === 'assistant' ? entry.bytes : 0),
+    0,
+  )
+  // Price the summary *before* the fold is allowed. The sidecar is a fresh,
+  // uncached request; a gate that assumes it is free overstates the benefit of
+  // every fold by the whole transcript, and then the saving is booked as if it
+  // had been real.
+  const willSummarise =
+    summarise &&
+    proseBytes >= MIN_SUMMARY_PROSE_BYTES &&
+    llm !== undefined &&
+    context?.provider !== undefined &&
+    context.model !== undefined
+  const transcript = willSummarise ? buildSummaryTranscript(session, draft) : undefined
+  const sidecarCostTokens =
+    transcript === undefined ? 0 : estimateTokens(transcript) + estimateTokens(FOLD_SUMMARY_INSTRUCTION) + 600 * 3
+  // `foldCostTokens` was the placeholder for exactly this cost, so the two are
+  // not additive — charging both would price the summary twice. Take the larger.
+  const effectiveFoldCost = willSummarise ? Math.max(deps.config.cadoc.foldCostTokens, sidecarCostTokens) : 0
+  const summarySkipReason: 'small' | 'no-route' | undefined =
+    willSummarise || !summarise ? undefined : proseBytes < MIN_SUMMARY_PROSE_BYTES ? 'small' : 'no-route'
+  // One value, two consumers: earnings and the gate must agree, or a profile
+  // with `residualTurns: 0` (auto) compares a real earning against
+  // `breakEven = Infinity` and the economic gate silently stops working.
+  const residualTurns = effectiveResidualTurns(deps.config.cadoc.residualTurns, tracker.usage.requests)
+
   const nodes = projection.snapshot.nodes
   const startIndex = nodes.findIndex((node) => node.seq === draft.startSeq)
   const endIndex = nodes.findIndex((node) => node.seq === draft.endSeq)
   const evaluation = evaluateReplace(
     projection.snapshot,
-    { startIndex, endIndex, replacementTokens: draft.estimatedTokens, sidechainCostTokens: 0 },
+    { startIndex, endIndex, replacementTokens: draft.estimatedTokens, sidechainCostTokens: sidecarCostTokens },
     { cacheReadRatio: deps.config.cadoc.cachePriceRatio, cacheWriteRatio: deps.config.cadoc.cacheWriteRatio },
-    effectiveResidualTurns(deps.config.cadoc.residualTurns, tracker.usage.requests),
+    residualTurns,
   )
   if (!evaluation.valid) {
     store.bumpStat('folds_skipped_invalid')
@@ -175,12 +215,12 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
   const baseNote = baseHeavy(overheadTokens, ceiling) ? ' base-heavy' : ''
   if (!force) {
     const verdict = evaluateGate({
-      residualTurns: deps.config.cadoc.residualTurns,
+      residualTurns,
       savedTokens: evaluation.savedTokensPerTurn,
       suffixTokens: evaluation.bustedSuffixTokens,
       cachePriceRatio: deps.config.cadoc.cachePriceRatio,
       cacheWriteRatio: deps.config.cadoc.cacheWriteRatio,
-      foldCostTokens: deps.config.cadoc.foldCostTokens,
+      foldCostTokens: effectiveFoldCost,
       totalTokens,
       rotCeiling: ceiling,
       minBatchTokens: deps.config.cadoc.minBatchTokens,
@@ -197,7 +237,18 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
     store.bumpStat('folds_forced')
   }
 
-  return { store, baseline, projection, draft, evaluation, totalTokens, tracker }
+  return {
+    store,
+    baseline,
+    projection,
+    draft,
+    evaluation,
+    totalTokens,
+    tracker,
+    ...(transcript === undefined ? {} : { transcript }),
+    willSummarise,
+    ...(summarySkipReason === undefined ? {} : { summarySkipReason }),
+  }
 }
 
 /** Commit one materialised plan and book its effect. */
@@ -260,7 +311,8 @@ function applyPlan(
  * @returns the applied plan, or undefined when the gate declined.
  */
 export function foldOnce(deps: FoldRunnerDeps, session: FoldableSession, signal?: AbortSignal, options?: { force?: boolean; overrides?: { tailTurns?: number; retainTokens?: number } }): ReturnType<typeof materializeFold> {
-  const prepared = prepare(deps, session, options?.force === true, options?.overrides)
+  // The synchronous path is the overflow rescue: it must never wait on a model.
+  const prepared = prepare(deps, session, options?.force === true, options?.overrides, false)
   if (prepared === undefined) return undefined
   const plan = materializeFold(session, prepared.draft, (event) => archiveEvent(prepared.store, event))
   prepared.store.gc(deps.config.store)
@@ -285,6 +337,22 @@ export function foldOnce(deps: FoldRunnerDeps, session: FoldableSession, signal?
 const MIN_SUMMARY_PROSE_BYTES = 2_048
 
 /**
+ * Briefing budget for one fold.
+ *
+ * The old `min(1200, shadowed × 25%)` was a constant: at 20k tokens 25% is 5k
+ * and at 400k it is 100k, so the 25% term never decided anything. A share of
+ * the fold that is clamped by an absolute floor and ceiling actually scales.
+ */
+function summaryCap(shadowedTokens: number): number {
+  return Math.min(Math.round(shadowedTokens * 0.25), Math.min(1_400, Math.max(700, Math.round(shadowedTokens * 0.03))))
+}
+
+/** Briefing budget while consolidating: room to keep every earlier briefing. */
+function consolidationCap(shadowedTokens: number): number {
+  return Math.min(Math.round(shadowedTokens * 0.25), Math.min(2_200, Math.max(1_200, Math.round(shadowedTokens * 0.03))))
+}
+
+/**
  * One fold per session at a time. The sidecar await is up to 15s, long enough
  * for the idle hook and the overflow guard to interleave on the same session —
  * which would pay for the summary twice and commit two overlapping plans.
@@ -302,7 +370,7 @@ export async function foldOnceAsync(deps: FoldRunnerDeps, session: FoldableSessi
 }
 
 async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession, signal?: AbortSignal, options?: { force?: boolean; overrides?: { tailTurns?: number; retainTokens?: number } }): Promise<ReturnType<typeof materializeFold>> {
-  const prepared = prepare(deps, session, options?.force === true, options?.overrides)
+  const prepared = prepare(deps, session, options?.force === true, options?.overrides, true)
   if (prepared === undefined) return undefined
 
   let summary: string | undefined
@@ -310,59 +378,59 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   let costTokens = 0
   const context = session.requestContext?.()
   const llm = deps.getLlm?.() ?? deps.llm
-  const proseBytes = prepared.draft.entries.reduce(
-    (total, entry) => total + (entry.role === 'user' || entry.role === 'assistant' ? entry.bytes : 0),
-    0,
-  )
-  const canSummarise = llm !== undefined && context?.provider !== undefined && context.model !== undefined
-  if (proseBytes < MIN_SUMMARY_PROSE_BYTES) {
+  const shadowed = new Set(prepared.draft.shadowedSeqs)
+  const shadowedTokens = prepared.projection.snapshot.nodes
+    .filter((node) => shadowed.has(node.seq))
+    .reduce((total, node) => total + node.estTokens, 0)
+  const consolidating = prepared.draft.absorbedTexts.length > 0
+  // Two tiers, because the two jobs are different sizes: a single fold needs a
+  // briefing, a consolidation needs to keep every earlier briefing it absorbs.
+  const cap = consolidating ? consolidationCap(shadowedTokens) : summaryCap(shadowedTokens)
+
+  if (prepared.summarySkipReason === 'small') {
     prepared.store.bumpStat('folds_summary_skipped_small')
-  } else if (signal?.aborted === true) {
-    summaryUnavailable = 'aborted'
-  } else if (!canSummarise) {
-    summaryUnavailable = 'no llm route'
-  } else {
-    // The transcript is real prose with tool output stubbed, not the
-    // deterministic directory: the directory is already cut to the first and
-    // last hundred characters of every message, which is precisely the text
-    // that lost the release procedure.
-    const transcript = buildSummaryTranscript(session, prepared.draft)
-    const request = buildFoldSummaryOptions({
-      provider: String(context?.provider),
-      model: String(context?.model),
-      digest: transcript,
-      // A runaway guard, not a budget: the instruction asks for 400-700 tokens
-      // and no honest answer reaches this.
-      maxTokens: 8_000,
-      sessionId: String(session.id),
-    })
-    const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
-    const text = result.ok ? result.text.trim() : ''
-    if (text.length === 0) {
-      summaryUnavailable = result.reason ?? 'empty'
-      prepared.store.bumpStat('folds_summary_fallback')
-      // The logger may not be wired to a file in every profile, so keep the
-      // reason where `ctx_recall({status:true})` can show it.
-      prepared.store.bumpStat(`fold_sidecar_fail:${summaryUnavailable.slice(0, 60)}`)
-      deps.log.info(`summary unavailable (${summaryUnavailable}); the checkpoint will say so`)
+  } else if (prepared.willSummarise && prepared.transcript !== undefined) {
+    if (signal?.aborted === true) {
+      summaryUnavailable = 'aborted'
     } else {
-      // Measure the cap against what the summary *replaces*, not against the
-      // checkpoint it replaces it with. 25% keeps a large fold's briefing from
-      // eating the savings, and the hard cap stops a 400k fold from buying a
-      // 100k-token briefing.
-      const shadowed = new Set(prepared.draft.shadowedSeqs)
-      const shadowedTokens = prepared.projection.snapshot.nodes
-        .filter((node) => shadowed.has(node.seq))
-        .reduce((total, node) => total + node.estTokens, 0)
-      const cap = Math.min(1_200, Math.round(shadowedTokens * 0.25))
-      summary =
-        prepared.draft.absorbedTexts.length > 0
+      const request = buildFoldSummaryOptions({
+        provider: String(context?.provider),
+        model: String(context?.model),
+        // Real prose with tool output stubbed, built and priced by `prepare`.
+        digest: prepared.transcript,
+        // A runaway guard, not a budget: the instruction asks for 400-700
+        // tokens, and a thinking model burns part of this on reasoning.
+        maxTokens: 4_000,
+        sessionId: String(session.id),
+      })
+      const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
+      const text = result.ok ? result.text.trim() : ''
+      if (text.length === 0) {
+        summaryUnavailable = result.reason ?? 'empty'
+        prepared.store.bumpStat('folds_summary_fallback')
+        // The logger may not be wired to a file in every profile, so keep the
+        // reason where `ctx_recall({status:true})` can show it.
+        prepared.store.bumpStat(`fold_sidecar_fail:${summaryUnavailable.slice(0, 60)}`)
+        deps.log.info(`summary unavailable (${summaryUnavailable}); the checkpoint will say so`)
+        // A failed consolidation must not erase the briefings it just absorbed:
+        // the previous summaries are still the best record of those turns.
+        if (consolidating) {
+          const carried = mergeSummarySections(prepared.draft.absorbedTexts, '', cap)
+          if (carried.length > 0) {
+            summary = `[ctx-vm] summary: unavailable (${summaryUnavailable}) for this fold; carried earlier briefings\n\n${carried}`
+          }
+        }
+      } else {
+        summary = consolidating
           ? // Consolidation merges deterministically; the model never retells an
             // older summary, because retelling is where facts drift away.
             mergeSummarySections(prepared.draft.absorbedTexts, text, cap)
           : capSummaryPriority(text, cap)
-      costTokens = estimateTokens(transcript) + estimateTokens(text) * 3
+        costTokens = estimateTokens(prepared.transcript) + estimateTokens(text) * 3
+      }
     }
+  } else if (prepared.summarySkipReason === 'no-route') {
+    summaryUnavailable = 'no llm route'
   }
 
   const plan = materializeFold(

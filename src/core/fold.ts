@@ -369,8 +369,9 @@ export function planFoldDraft(source: FoldSource, projection: SessionProjection,
       absorbedSeqs.push(node.seq)
       if (node.blockId !== undefined) absorbedBlockIds.push(node.blockId)
       // Only a checkpoint that carries a structured summary is worth merging;
-      // a one-line pointer has nothing to contribute.
-      if (/\n## /.test(text)) absorbedTexts.push(text)
+      // a one-line pointer has nothing to contribute. Anchored at line start:
+      // a single-section summary begins with `## ` on the first line.
+      if (/^## /m.test(text)) absorbedTexts.push(text)
       for (const match of text.matchAll(/standing state \(auto\): agents=\[([^\]]*)\]/g)) {
         for (const name of (match[1] ?? '').split(',')) {
           const trimmed = name.trim()
@@ -520,20 +521,23 @@ export function materializeFold(
   const summary = options?.summary?.trim() ?? ''
   const absorbed = draft.absorbedLines.length > 0 ? [...draft.absorbedLines] : []
   const standing = standingStateLine(draft.entries, draft.carriedAgents)
+  // A directory that could not be summarised must say so. This applies to both
+  // renderings: the `index` mode keeps every message but only 64 characters of
+  // each, which loses the middle of a long message even harder than the
+  // aggregate does.
+  const unavailableBanner =
+    options?.summaryUnavailable === undefined
+      ? []
+      : [
+          `[ctx-vm] summary: unavailable (${options.summaryUnavailable}); directory only — verify procedures and decisions with ctx_recall({ id: "${blockId}" }) before acting`,
+        ]
   const text =
     summary.length > 0
       ? [summary, '', ...(standing === undefined ? [] : [standing]), ...absorbed, ...renderFoldFooter(blockId)].join('\n')
       : draft.mode === 'index'
-        ? fullIndex
+        ? [...unavailableBanner, fullIndex].join('\n')
         : [
-            // A directory that could not be summarised must say so. Silently
-            // handing over a truncated view is how a model concludes that no
-            // procedure was ever established.
-            ...(options?.summaryUnavailable === undefined
-              ? []
-              : [
-                  `[ctx-vm] summary: unavailable (${options.summaryUnavailable}); deterministic directory only — verify procedures and decisions with ctx_recall({ id: "${blockId}" }) before acting`,
-                ]),
+            ...unavailableBanner,
             renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed, draft.carriedAgents),
           ].join('\n')
   return {
