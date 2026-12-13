@@ -15,8 +15,23 @@ import type { TrackerRegistry } from '../state.ts'
 import { FOLD_SUMMARY_INSTRUCTION, SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens } from '../core/tokens.ts'
 import { buildSummaryTranscript } from '../core/transcript.ts'
+import {
+  abortPending,
+  beginPending,
+  clearPending,
+  failPending,
+  finishPending,
+  getPending,
+  getRetryTarget,
+  hasPending,
+  setRetryTarget,
+  takeFailure,
+  takeSummaryRetry,
+  type PendingFold,
+} from '../core/pending.ts'
 import { capSummaryPriority, mergeSummarySections } from '../core/checkpoint.ts'
 import { captureBaseline, commitFold, materializeFold, planFoldDraft, type FoldDraft, type FoldSource } from '../core/fold.ts'
+import { renderFoldFooter, standingStateLine } from '../core/fold.ts'
 import { evaluateGate, baseHeavy, effectiveResidualTurns } from '../core/gate.ts'
 import { evaluateReplace } from '../core/planner.ts'
 import { projectSession, textOfEvent, type ProjectEvent } from '../core/project.ts'
@@ -99,15 +114,19 @@ export function archiveEvent(store: ReturnType<StoreRegistry['get']>, event: unk
   return `obj:${shortHandle(record.hash, 16)}`
 }
 
-/** Everything decided before a byte is written. */
-interface Prepared {
+/** The slice of a prepared fold that committing actually needs. */
+interface PlanContext {
   store: ReturnType<StoreRegistry['get']>
   baseline: ReturnType<typeof captureBaseline>
-  projection: ReturnType<typeof projectSession>
-  draft: NonNullable<ReturnType<typeof planFoldDraft>>
   evaluation: ReturnType<typeof evaluateReplace>
   totalTokens: number
   tracker: ReturnType<TrackerRegistry['get']>
+}
+
+/** Everything decided before a byte is written. */
+interface Prepared extends PlanContext {
+  projection: ReturnType<typeof projectSession>
+  draft: NonNullable<ReturnType<typeof planFoldDraft>>
   /** Built once, priced before the fold is allowed, reused by the caller. */
   transcript?: string
   willSummarise: boolean
@@ -122,6 +141,7 @@ function prepare(
   force = false,
   overrides?: { tailTurns?: number; retainTokens?: number },
   summarise = false,
+  quiet = false,
 ): Prepared | undefined {
   const store = deps.registry.get(String(session.id))
   const baseline = captureBaseline(session)
@@ -191,8 +211,10 @@ function prepare(
     residualTurns,
   )
   if (!evaluation.valid) {
-    store.bumpStat('folds_skipped_invalid')
-    deps.log.debug(`fold skipped: ${evaluation.rejectReason ?? 'invalid range'}`)
+    if (!quiet) {
+      store.bumpStat('folds_skipped_invalid')
+      deps.log.debug(`fold skipped: ${evaluation.rejectReason ?? 'invalid range'}`)
+    }
     return undefined
   }
 
@@ -226,11 +248,13 @@ function prepare(
       minBatchTokens: deps.config.cadoc.minBatchTokens,
     })
     if (!verdict.fire && deps.config.cadoc.enabled) {
-      store.bumpStat('folds_declined')
-      deps.log.debug(`fold declined (${verdict.reason}); net=${Math.round(verdict.netBenefit)}`)
-      deps.diag?.(
-        `fold declined sid=${session.id.slice(0, 8)} reason=${verdict.reason} total=${totalTokens} events=${projectedTokens} overhead=${overheadTokens} saved=${Math.round(evaluation.savedTokensPerTurn)} suffix=${Math.round(evaluation.bustedSuffixTokens)} ceiling=${Math.round(ceiling)}${baseNote} minBatch=${deps.config.cadoc.minBatchTokens} net=${Math.round(verdict.netBenefit)}`,
-      )
+      if (!quiet) {
+        store.bumpStat('folds_declined')
+        deps.log.debug(`fold declined (${verdict.reason}); net=${Math.round(verdict.netBenefit)}`)
+        deps.diag?.(
+          `fold declined sid=${session.id.slice(0, 8)} reason=${verdict.reason} total=${totalTokens} events=${projectedTokens} overhead=${overheadTokens} saved=${Math.round(evaluation.savedTokensPerTurn)} suffix=${Math.round(evaluation.bustedSuffixTokens)} ceiling=${Math.round(ceiling)}${baseNote} minBatch=${deps.config.cadoc.minBatchTokens} net=${Math.round(verdict.netBenefit)}`,
+        )
+      }
       return undefined
     }
   } else {
@@ -255,7 +279,7 @@ function prepare(
 function applyPlan(
   deps: FoldRunnerDeps,
   session: FoldableSession,
-  prepared: Prepared,
+  prepared: PlanContext,
   plan: NonNullable<ReturnType<typeof materializeFold>>,
   signal: AbortSignal | undefined,
   extraCostTokens = 0,
@@ -376,6 +400,9 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   let summary: string | undefined
   let summaryUnavailable: string | undefined
   let costTokens = 0
+  // A briefing that failed during the turn already spent its money and reported
+  // why; asking again in the same turn would only pay twice for the same answer.
+  const speculativeFailure = takeFailure(String(session.id))
   const context = session.requestContext?.()
   const llm = deps.getLlm?.() ?? deps.llm
   const shadowed = new Set(prepared.draft.shadowedSeqs)
@@ -387,7 +414,9 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   // briefing, a consolidation needs to keep every earlier briefing it absorbs.
   const cap = consolidating ? consolidationCap(shadowedTokens) : summaryCap(shadowedTokens)
 
-  if (prepared.summarySkipReason === 'small') {
+  if (speculativeFailure !== undefined) {
+    summaryUnavailable = speculativeFailure
+  } else if (prepared.summarySkipReason === 'small') {
     prepared.store.bumpStat('folds_summary_skipped_small')
   } else if (prepared.willSummarise && prepared.transcript !== undefined) {
     if (signal?.aborted === true) {
@@ -446,11 +475,276 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
     prepared.store.bumpStat('folds_skipped_archive')
     return undefined
   }
-  return applyPlan(deps, session, prepared, plan, signal, costTokens)
+  const applied = applyPlan(deps, session, prepared, plan, signal, costTokens)
+  if (applied !== undefined && summaryUnavailable !== undefined) {
+    // This checkpoint shipped a directory; remember how to repair it later.
+    setRetryTarget(String(session.id), { blockId: applied.blockId, draft: prepared.draft })
+  }
+  return applied
+}
+
+/* ------------------------------------------------------------------------ *
+ * Speculative folds: plan and summarise during the turn, commit at its end.
+ *
+ * The fold range is settled history, so pinning it mid-turn is safe by
+ * construction; the only thing that can invalidate it is someone *rewriting*
+ * that history, which `abortPending` watches for.
+ * ------------------------------------------------------------------------ */
+
+/** Wait for `promise`, but report `false` the moment the window is taken back. */
+function raceSignal(promise: Promise<void>, signal: AbortSignal | undefined): Promise<boolean> {
+  if (signal === undefined) return promise.then(() => true)
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => resolve(false)
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    })
+  })
+}
+
+/** Briefing budget for one range; mirrors the inline path. */
+function capFor(draft: FoldDraft, shadowedTokens: number): number {
+  return draft.absorbedTexts.length > 0 ? consolidationCap(shadowedTokens) : summaryCap(shadowedTokens)
+}
+
+/** Shape a raw model answer into the briefing that will be committed. */
+function shapeSummary(draft: FoldDraft, text: string, shadowedTokens: number): string {
+  const cap = capFor(draft, shadowedTokens)
+  return draft.absorbedTexts.length > 0
+    ? mergeSummarySections(draft.absorbedTexts, text, cap)
+    : capSummaryPriority(text, cap)
+}
+
+/** Token total of the range a draft replaces. */
+function shadowedTokensOf(projection: ReturnType<typeof projectSession>, draft: FoldDraft): number {
+  const shadowed = new Set(draft.shadowedSeqs)
+  return projection.snapshot.nodes.filter((node) => shadowed.has(node.seq)).reduce((total, node) => total + node.estTokens, 0)
+}
+
+/**
+ * Start a briefing for settled history while the turn is still running.
+ *
+ * Called from a `session/event` observer, never awaited by the caller: the point
+ * is that the model call overlaps the turn instead of following it.
+ */
+export async function startSpeculativeFold(deps: FoldRunnerDeps, session: FoldableSession): Promise<void> {
+  const id = String(session.id)
+  if (!deps.config.fold.apply || activeFolds.has(id) || hasPending(id)) return
+  // Quiet: this runs on every tool result, so it must not touch counters or the
+  // diagnostic log unless it actually starts a briefing.
+  const prepared = prepare(deps, session, false, undefined, true, true)
+  if (prepared === undefined) return
+  if (!prepared.willSummarise || prepared.transcript === undefined) return
+  const context = session.requestContext?.()
+  const llm = deps.getLlm?.() ?? deps.llm
+  if (llm === undefined || context?.provider === undefined || context.model === undefined) return
+
+  const entry = beginPending(id, prepared.draft)
+  if (entry === undefined) return
+  prepared.store.bumpStat('fold_speculation_started')
+  deps.log.debug(`speculative fold started: seq ${prepared.draft.startSeq}..${prepared.draft.endSeq}`)
+  try {
+    const request = buildFoldSummaryOptions({
+      provider: String(context.provider),
+      model: String(context.model),
+      digest: prepared.transcript,
+      maxTokens: 4_000,
+      sessionId: id,
+      signal: entry.controller.signal,
+    })
+    const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, entry.controller.signal)
+    const text = result.ok ? result.text.trim() : ''
+    if (text.length === 0) {
+      const reason = result.reason ?? 'empty'
+      prepared.store.bumpStat('fold_speculation_failed')
+      prepared.store.bumpStat(`fold_sidecar_fail:${reason.slice(0, 60)}`)
+      failPending(entry, reason)
+      deps.log.info(`speculative briefing failed (${reason}); the turn-end fold will use the directory`)
+      return
+    }
+    const shadowedTokens = shadowedTokensOf(prepared.projection, prepared.draft)
+    const summary = shapeSummary(prepared.draft, text, shadowedTokens)
+    const costTokens = estimateTokens(prepared.transcript) + estimateTokens(text) * 3
+    // The money is gone the moment the answer arrives, so book it here and not
+    // at commit time — otherwise discarded briefings vanish from the ledger.
+    prepared.store.bumpStat('fold_sidecar_tokens_est', costTokens)
+    finishPending(entry, summary, costTokens)
+    deps.log.debug(`speculative briefing ready: ${summary.length} chars`)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'speculative fold failed'
+    prepared.store.bumpStat('fold_speculation_failed')
+    failPending(entry, reason)
+    deps.log.info(`speculative briefing failed (${reason})`)
+  }
+}
+
+/**
+ * Commit the briefing that was prepared during the turn.
+ *
+ * Re-prices the range against the *current* projection first: the briefing is a
+ * sunk cost by now, so this is the last chance to notice that the fold is no
+ * longer worth its cache invalidation.
+ */
+function commitPendingFold(
+  deps: FoldRunnerDeps,
+  session: FoldableSession,
+  entry: PendingFold,
+  signal: AbortSignal | undefined,
+): ReturnType<typeof materializeFold> {
+  const id = String(session.id)
+  const store = deps.registry.get(id)
+  const tracker = deps.trackers.get(id)
+  const plan = materializeFold(session, entry.draft, (event) => archiveEvent(store, event), { summary: entry.summary ?? '' })
+  if (plan === undefined) {
+    store.bumpStat('folds_skipped_archive')
+    store.bumpStat('fold_speculation_discarded')
+    return undefined
+  }
+  const ceiling = rotCeiling(session.requestContext?.()?.contextWindow ?? tracker.usage.contextWindow, deps.config.cadoc.contextWindowRatio, deps.config.cadoc.absoluteRotCap)
+  const effectiveRetain = Math.min(deps.config.zone.retainTokens, Math.floor(ceiling * 0.3))
+  const projection = projectSession(session, { tailTurns: deps.config.zone.tailTurns, retainTokens: effectiveRetain })
+  const nodes = projection.snapshot.nodes
+  const startIndex = nodes.findIndex((node) => node.seq === plan.startSeq)
+  const endIndex = nodes.findIndex((node) => node.seq === plan.endSeq)
+  if (startIndex < 0 || endIndex < startIndex) {
+    store.bumpStat('fold_speculation_discarded')
+    return undefined
+  }
+  const evaluation = evaluateReplace(
+    projection.snapshot,
+    { startIndex, endIndex, replacementTokens: entry.draft.estimatedTokens, sidechainCostTokens: 0 },
+    { cacheReadRatio: deps.config.cadoc.cachePriceRatio, cacheWriteRatio: deps.config.cadoc.cacheWriteRatio },
+    effectiveResidualTurns(deps.config.cadoc.residualTurns, tracker.usage.requests),
+  )
+  const totalTokens = Math.max(tracker.usage.lastPromptTokens, nodes.reduce((total, node) => total + node.estTokens, 0))
+  // foldCostTokens 0: the briefing has already been paid for.
+  const verdict = evaluateGate({
+    residualTurns: effectiveResidualTurns(deps.config.cadoc.residualTurns, tracker.usage.requests),
+    savedTokens: evaluation.savedTokensPerTurn,
+    suffixTokens: evaluation.bustedSuffixTokens,
+    cachePriceRatio: deps.config.cadoc.cachePriceRatio,
+    cacheWriteRatio: deps.config.cadoc.cacheWriteRatio,
+    foldCostTokens: 0,
+    totalTokens,
+    rotCeiling: ceiling,
+    minBatchTokens: deps.config.cadoc.minBatchTokens,
+  })
+  if (!verdict.fire && deps.config.cadoc.enabled) {
+    store.bumpStat('fold_speculation_discarded')
+    store.bumpStat('fold_speculation_wasted_tokens', entry.costTokens)
+    deps.log.info(`speculative fold dropped at the last check (${verdict.reason}); saved ${Math.round(verdict.netBenefit)}`)
+    return undefined
+  }
+  const context = { store, baseline: captureBaseline(session), evaluation, totalTokens, tracker }
+  const applied = applyPlan(deps, session, context, plan, signal, 0)
+  if (applied === undefined) {
+    store.bumpStat('fold_speculation_discarded')
+    store.bumpStat('fold_speculation_wasted_tokens', entry.costTokens)
+    return undefined
+  }
+  store.bumpStat('fold_speculation_committed')
+  return applied
+}
+
+/**
+ * Hand a prepared briefing to the committing step, waiting if it is still
+ * running. A window that closes early keeps the briefing for the next turn
+ * instead of throwing away a paid answer.
+ */
+export async function consumePendingFold(
+  deps: FoldRunnerDeps,
+  session: FoldableSession,
+  signal: AbortSignal | undefined,
+): Promise<ReturnType<typeof materializeFold>> {
+  const id = String(session.id)
+  const entry = getPending(id)
+  if (entry === undefined) return undefined
+  if (entry.state === 'running') {
+    const settled = await raceSignal(entry.settled, signal)
+    if (!settled) {
+      deps.log.debug('maintenance window closed while the briefing was running; keeping it')
+      return undefined
+    }
+  }
+  const current = getPending(id)
+  if (current === undefined) return undefined
+  clearPending(id)
+  if (current.state !== 'ready' || current.summary === undefined) return undefined
+  deps.log.debug(`committing a briefing prepared during the turn (${current.summary.length} chars)`)
+  return commitPendingFold(deps, session, current, signal)
 }
 
 /** Per-agent overflow retries, so a fold that is still too small cannot loop. */
 const overflowAttempts = new WeakMap<object, number>()
+
+/**
+ * Rebuild the briefing for a checkpoint that had to ship a directory.
+ *
+ * Runs inside the maintenance window, never during the turn: the fold itself is
+ * a surface write, and a surface write mid-turn would be a different feature
+ * with a different risk profile. Only the paid-for text is replaced.
+ */
+async function retryBriefing(deps: FoldRunnerDeps, session: FoldableSession, signal: AbortSignal | undefined): Promise<void> {
+  const id = String(session.id)
+  const target = getRetryTarget(id)
+  if (target === undefined) return
+  const context = session.requestContext?.()
+  const llm = deps.getLlm?.() ?? deps.llm
+  if (llm === undefined || context?.provider === undefined || context.model === undefined) return
+  const store = deps.registry.get(id)
+  const transcript = buildSummaryTranscript(session, target.draft)
+  const request = buildFoldSummaryOptions({
+    provider: String(context.provider),
+    model: String(context.model),
+    digest: transcript,
+    maxTokens: 4_000,
+    sessionId: id,
+  })
+  const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, signal)
+  const text = result.ok ? result.text.trim() : ''
+  if (text.length === 0) {
+    store.bumpStat('fold_summary_retry_failed')
+    return
+  }
+  const ceiling = rotCeiling(session.requestContext?.()?.contextWindow ?? deps.trackers.get(id).usage.contextWindow, deps.config.cadoc.contextWindowRatio, deps.config.cadoc.absoluteRotCap)
+  const projection = projectSession(session, {
+    tailTurns: deps.config.zone.tailTurns,
+    retainTokens: Math.min(deps.config.zone.retainTokens, Math.floor(ceiling * 0.3)),
+  })
+  const summary = shapeSummary(target.draft, text, shadowedTokensOf(projection, target.draft))
+  const seq = session.surface.nodes.find((candidate) => {
+    const event = session.eventAt(candidate)
+    if (event === undefined || event.data === null || typeof event.data !== 'object') return false
+    return (event.data as { source?: { blockId?: string } }).source?.blockId === target.blockId
+  })
+  if (seq === undefined) {
+    store.bumpStat('fold_summary_retry_failed')
+    return
+  }
+  // Keep the deterministic tail the directory checkpoint carried: the retry
+  // fixes the briefing, it does not drop the standing-agent line with it.
+  const standing = standingStateLine(target.draft.entries, target.draft.carriedAgents)
+  const body = [summary, '', ...(standing === undefined ? [] : [standing]), ...renderFoldFooter(target.blockId)].join('\n')
+  // One node replaces itself: the node count and every other node stay put, so
+  // this cannot disturb the ranges anything else is citing.
+  session.append(
+    'user/message',
+    {
+      id: `ctxvm-retry-${target.blockId}`,
+      role: 'user',
+      content: [{ type: 'text', text: body }],
+      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: `briefing restored (${target.draft.nodeCount} messages)`, blockId: target.blockId },
+    },
+    { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] },
+  )
+  // The retry bought real tokens; it must appear in the spend ledger too.
+  store.bumpStat('fold_sidecar_tokens_est', estimateTokens(transcript) + estimateTokens(text) * 3)
+  store.bumpStat('fold_summary_retried')
+  deps.log.info(`briefing restored for ${target.blockId}`)
+}
 
 /**
  * Emergency path: the provider rejected the request because the context window
@@ -524,6 +818,13 @@ export function installFoldRunner(ctx: Context, deps: FoldRunnerDeps): () => voi
     void run
       .call(candidate, async (signal: AbortSignal) => {
         try {
+          if (takeSummaryRetry(String(candidate.session.id))) {
+            await retryBriefing(deps, candidate.session, signal)
+          }
+          // A briefing prepared during the turn commits with no model call at
+          // all; only when there is none does the fold summarise inline.
+          const prepared = await consumePendingFold(deps, candidate.session, signal)
+          if (prepared !== undefined) return
           await foldOnceAsync(deps, candidate.session, signal)
         } catch (error) {
           deps.log.error('fold failed; the session is unchanged', error)

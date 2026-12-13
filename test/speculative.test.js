@@ -1,0 +1,173 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Config } from '../lib/config.js'
+import { StoreRegistry } from '../lib/core/store.js'
+import { Logger } from '../lib/log.js'
+import { TrackerRegistry } from '../lib/state.js'
+import { consumePendingFold, foldOnceAsync, startSpeculativeFold } from '../lib/seams/fold-runner.js'
+import { getPending, hasPending, resetPending, takeSummaryRetry, requestSummaryRetry, setRetryTarget } from '../lib/core/pending.js'
+
+const log = new Logger('silent')
+
+const append = (seq, type, data) => ({ type, seq, time: 0, data, surfaceOp: 'append' })
+const system = (seq, text) =>
+  append(seq, 'system/message', { turn: 0, step: 0, message: { role: 'system', content: [{ type: 'text', text }], source: { kind: 'system-prompt' } } })
+const user = (seq, text) => append(seq, 'user/message', { id: `m${seq}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
+const assistant = (seq, turn, blocks) => append(seq, 'assistant/message', { turn, step: 1, message: { role: 'assistant', content: blocks }, stream: [] })
+
+function fakeSession(events) {
+  const all = [...events]
+  return {
+    all,
+    id: 's1',
+    surface: {
+      get nodes() {
+        return all.map((event) => event.seq)
+      },
+      get contentGeneration() {
+        return all.filter((event) => typeof event.surfaceOp === 'object').length
+      },
+    },
+    eventAt: (seq) => all.find((event) => event.seq === seq),
+    requestHeader: () => ({ tools: [{ name: 'read' }] }),
+    requestContext: () => ({ provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 }),
+    append(type, data, meta) {
+      const seq = all.length
+      const event = { type, seq, time: 0, data, ...meta }
+      all.push(event)
+      return event
+    },
+  }
+}
+
+function harness(events, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ctxvm-spec-'))
+  const registry = new StoreRegistry(dir)
+  const config = Config({ dbDir: dir, fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, zone: { tailTurns: 2, retainTokens: 0 }, cadoc: { minBatchTokens: 100, residualTurns: 5_000 }, ...overrides })
+  const trackers = new TrackerRegistry()
+  const deps = { config, registry, trackers, log }
+  return {
+    deps,
+    registry,
+    trackers,
+    session: fakeSession(events),
+    cleanup: () => {
+      registry.closeAll()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    },
+  }
+}
+
+/** Four turns of prose, so Zone 2 holds the first two and the tail protects the rest. */
+function proseScenario() {
+  const filler = 'the digests are stable and the build is deterministic\n'.repeat(30)
+  const procedure = ['Release is automated.', filler, 'A v* tag publishes through .github/workflows/publish.yml.', filler, 'Done.'].join('\n')
+  return [
+    system(0, 'sys'),
+    user(1, 'how do we release this?'),
+    assistant(2, 1, [{ type: 'text', text: procedure }]),
+    user(3, 'ok'),
+    assistant(4, 2, [{ type: 'text', text: 'noted' }]),
+    user(5, 'carry on'),
+    assistant(6, 3, [{ type: 'text', text: 'sure' }]),
+    user(7, 'next'),
+    assistant(8, 4, [{ type: 'text', text: 'done' }]),
+    user(9, 'the live question'),
+  ]
+}
+
+function summarisingLlm(seen = { calls: 0 }) {
+  return {
+    seen,
+    async *stream() {
+      seen.calls += 1
+      yield { type: 'text-delta', text: '## Procedures & Commands\n- `v*` tag → .github/workflows/publish.yml' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+}
+
+test('a briefing is prepared mid-turn and lands at the turn boundary with no second call', async () => {
+  resetPending()
+  const llm = summarisingLlm()
+  const h = harness(proseScenario())
+  try {
+    await startSpeculativeFold({ ...h.deps, llm }, h.session)
+    assert.equal(llm.seen.calls, 1, 'the model is asked exactly once, during the turn')
+    assert.equal(hasPending('s1'), true, 'the answer waits as a pending plan')
+    assert.equal(h.session.all.length, proseScenario().length, 'nothing was written to the surface yet')
+    assert.equal(getPending('s1')?.state, 'ready')
+
+    // The turn keeps going: more messages land after the pinned range.
+    h.session.append('user/message', { id: 'm9', role: 'user', content: [{ type: 'text', text: 'more work' }], source: { kind: 'user' } })
+    h.session.append('assistant/message', { turn: 5, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, stream: [] })
+
+    const plan = await consumePendingFold(h.deps, h.session, undefined)
+    assert.ok(plan !== undefined, `stats=${JSON.stringify(h.registry.get('s1').stats())}`)
+    assert.equal(plan.summarised, true)
+    assert.equal(llm.seen.calls, 1, 'committing costs no model call')
+    const stats = h.registry.get('s1').stats()
+    assert.equal(stats['fold_speculation_committed'], 1)
+    assert.equal(stats['fold_speculation_started'], 1)
+    assert.ok((stats['fold_sidecar_tokens_est'] ?? 0) > 0, 'the spend is booked when the answer arrives')
+    assert.equal(hasPending('s1'), false)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('no briefing is started when the gate would decline the fold', async () => {
+  resetPending()
+  const llm = summarisingLlm()
+  // A huge residual expectation with a tiny batch: the fold itself is not worth it.
+  const h = harness(proseScenario(), { cadoc: { minBatchTokens: 10_000_000, residualTurns: 1 } })
+  try {
+    await startSpeculativeFold({ ...h.deps, llm }, h.session)
+    assert.equal(llm.seen.calls, 0, 'the gate is consulted before any money is spent')
+    assert.equal(hasPending('s1'), false)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('a failed briefing falls back to a directory checkpoint and offers a retry', async () => {
+  resetPending()
+  const llm = {
+    async *stream() {
+      yield { type: 'finish', reason: { kind: 'timeout' } }
+    },
+  }
+  const h = harness(proseScenario())
+  try {
+    await startSpeculativeFold({ ...h.deps, llm }, h.session)
+    assert.equal(getPending('s1')?.state, 'failed')
+
+    const consumed = await consumePendingFold(h.deps, h.session, undefined)
+    assert.equal(consumed, undefined, 'a failed briefing is not committed by the pending path')
+
+    const plan = await foldOnceAsync({ ...h.deps, llm }, h.session)
+    assert.ok(plan !== undefined)
+    assert.equal(plan.summarised, false)
+    assert.match(plan.text, /summary: unavailable \(timeout\)/)
+    assert.match(plan.label, /briefing failed/)
+    assert.match(plan.label, /retry/)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('the retry queue only accepts sessions that have something to fix', () => {
+  resetPending()
+  assert.equal(requestSummaryRetry('s1'), false, 'nothing to retry without a target')
+  setRetryTarget('s1', { blockId: 'blk_0000000000000000', draft: { entries: [] } })
+  assert.equal(requestSummaryRetry('s1'), true)
+  assert.equal(takeSummaryRetry('s1'), true)
+  assert.equal(takeSummaryRetry('s1'), false, 'the queue drains once')
+  resetPending()
+})

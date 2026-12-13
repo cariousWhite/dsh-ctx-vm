@@ -83,6 +83,8 @@ export interface FoldPlan {
   absorbedBlockIds: string[]
   /** True when the body came from the LLM summary rather than the directory. */
   summarised?: boolean
+  /** One-line label for the fold notice; carries the summary outcome. */
+  label: string
 }
 
 /** Structural read side a fold caller needs. */
@@ -540,6 +542,14 @@ export function materializeFold(
             ...unavailableBanner,
             renderFoldAggregate(draft.entries, draft.startSeq, draft.endSeq, blockId, absorbed, draft.carriedAgents),
           ].join('\n')
+  // The notice above the checkpoint is the only place a user can see what the
+  // fold did, and whether the briefing they are relying on actually exists.
+  const label =
+    summary.length > 0
+      ? `folded ${draft.nodeCount} messages (AI briefing)`
+      : options?.summaryUnavailable === undefined
+        ? `folded ${draft.nodeCount} messages`
+        : `folded ${draft.nodeCount} messages — briefing failed (${options.summaryUnavailable}); retry with ctx_recall({ retry: "summary" })`
   return {
     startSeq: draft.startSeq,
     endSeq: draft.endSeq,
@@ -554,6 +564,7 @@ export function materializeFold(
     objectHandles,
     absorbedBlockIds: [...draft.absorbedBlockIds],
     summarised: summary.length > 0,
+    label,
   }
 }
 
@@ -602,11 +613,19 @@ export function commitFold(
   signal?: { readonly aborted: boolean },
 ): FoldCommitResult {
   if (signal?.aborted === true) return { applied: false, reason: 'aborted' }
+  const nodes = session.surface.nodes
+  // A plain append does not bump `contentGeneration`
+  // (dsh-session/src/surface.ts:573-583); only a replace or a projection does.
+  // So this test still catches a concurrent rewrite, while a plan made mid-turn
+  // can commit after the turn appended more messages.
   if ((session.surface.contentGeneration ?? 0) !== baseline.contentGeneration) {
     return { applied: false, reason: 'surface generation moved' }
   }
-  const nodes = session.surface.nodes
-  if (nodes.length !== baseline.nodeCount) return { applied: false, reason: 'surface length moved' }
+  // The range is the invariant, not the length: a speculative fold is planned
+  // mid-turn and committed at the turn boundary, so the surface always grows in
+  // between. Shrinking means something replaced history, which the slice check
+  // below would catch anyway.
+  if (nodes.length < baseline.nodeCount) return { applied: false, reason: 'surface shrank' }
 
   const startIndex = nodes.indexOf(plan.startSeq)
   const endIndex = nodes.indexOf(plan.endSeq)
@@ -622,7 +641,7 @@ export function commitFold(
       id: `ctxvm-${shortHandle(sha256Hex(plan.text), 16)}`,
       role: 'user',
       content: [{ type: 'text', text: plan.text }],
-      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: `folded ${plan.nodeCount} messages`, blockId: plan.blockId },
+      source: { kind: 'ctxvm-checkpoint', form: 'notice', summary: plan.label, blockId: plan.blockId },
     },
     {
       surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },

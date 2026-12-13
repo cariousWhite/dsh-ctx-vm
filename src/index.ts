@@ -18,6 +18,8 @@ import { Logger } from './log.ts'
 import { installEntryDefence } from './seams/post-execute.ts'
 import { installFoldDryRun } from './seams/fold-dryrun.ts'
 import { installFoldRunner, installOverflowGuard } from './seams/fold-runner.ts'
+import { installSpeculativeFolds } from './seams/speculate.ts'
+import { abortPending, clearPending } from './core/pending.ts'
 import { installSessionEvents } from './seams/session-events.ts'
 import { installRecallTool } from './seams/tools-recall.ts'
 import { installZone0 } from './seams/zone0.ts'
@@ -123,6 +125,9 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
     // Emergency path for CONTEXT_WINDOW_EXCEEDED: shrink deterministically and
     // let the loop retry, instead of leaving the turn to fail.
     installOverflowGuard(ctx, { config, registry, trackers, log, diag: (text) => diagLine(registry.directory, text) })
+    // The briefing for the next fold is written while the turn is still running,
+    // so the fold itself lands at the turn boundary with no model call.
+    installSpeculativeFolds(ctx, { config, registry, trackers, log, getLlm: resolveLlm })
   })
 
   // Zone 0 and ctx_recall depend on services that may mount after this row: the
@@ -183,6 +188,10 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
   // session goes away. Both handlers are idempotent.
   const release = (sessionId: string): void => {
     try {
+      // A briefing that is still running belongs to a session nobody will read
+      // again: stop the request rather than let it finish and be dropped.
+      abortPending(sessionId, 'session disposed')
+      clearPending(sessionId)
       registry.close(sessionId)
       trackers.delete(sessionId)
     } catch (error) {

@@ -112,7 +112,7 @@ test('committing produces one replacement that the real fold collapses in place'
   assert.deepEqual(after.snapshot.nodes.find((node) => node.seq === 8)?.coveredRange, { startSeq: 1, endSeq: 4 })
 })
 
-test('a commit is refused when the surface moved underneath the plan', () => {
+test('a commit tolerates an appended tail but refuses a rewritten range', () => {
   const events = scenario()
   const projection = projectSession(surfaceOf(events), { tailTurns: 1 })
   const plan = planDeterministicFold(surfaceOf(events), projection, { maxTokens: 400, minNodes: 2, archive })
@@ -120,22 +120,29 @@ test('a commit is refused when the surface moved underneath the plan', () => {
   const aborted = fakeSession(events)
   assert.deepEqual(commitFold(aborted, plan, captureBaseline(aborted), { aborted: true }), { applied: false, reason: 'aborted' })
 
+  // A speculative fold is planned mid-turn and committed at the turn boundary,
+  // so the surface is always longer by then. That must not refuse the commit.
   const grown = fakeSession(events)
   const baseline = captureBaseline(grown)
   grown.all.push(user(grown.all.length, 'a new question landed first'))
-  assert.deepEqual(commitFold(grown, plan, baseline), { applied: false, reason: 'surface length moved' })
+  assert.deepEqual(commitFold(grown, plan, baseline), { applied: true })
 
+  // Rewriting a message *inside* the range is a different matter: the slice the
+  // plan was priced against no longer exists.
   const replaced = fakeSession(events)
   const replacedBaseline = captureBaseline(replaced)
+  const inside = plan.shadowedSeqs[0]
   replaced.all.push({
     type: 'user/message',
     seq: replaced.all.length,
     time: 0,
     data: { id: 'x', role: 'user', content: [{ type: 'text', text: 'other fold' }], source: { kind: 'ctxvm-checkpoint' } },
-    surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 },
-    sourceEventSeqs: [5],
+    surfaceOp: { op: 'replace', startSeq: inside, endSeq: inside },
+    sourceEventSeqs: [inside],
   })
-  assert.deepEqual(commitFold(replaced, plan, replacedBaseline), { applied: false, reason: 'surface generation moved' })
+  const refused = commitFold(replaced, plan, replacedBaseline)
+  assert.equal(refused.applied, false)
+  assert.match(String(refused.reason), /range|generation/)
 })
 
 test('the citation is dense: a replacement missing one shadowed node is rejected by DSH', () => {

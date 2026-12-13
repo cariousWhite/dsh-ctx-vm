@@ -9,6 +9,7 @@ import { shortHandle } from '../core/hash.ts'
 import type { StoreRegistry } from '../core/store.ts'
 import { projectSession } from '../core/project.ts'
 import { buildSidecarOptions, runSidecar } from '../core/sidecar.ts'
+import { pendingState, requestSummaryRetry } from '../core/pending.ts'
 import type { Logger } from '../log.ts'
 
 /** Default page size, in lines. */
@@ -35,6 +36,7 @@ export const PARAMETERS: Record<string, unknown> = {
     offset: { type: 'integer', description: '1-based first line of the page. Defaults to 1.' },
     limit: { type: 'integer', description: `Lines per page. Defaults to ${DEFAULT_LIMIT}, maximum ${MAX_LIMIT}.` },
     status: { type: 'boolean', description: 'Return the live zone breakdown and fold counters instead of a page.' },
+    retry: { type: 'string', enum: ['summary'], description: 'Queue a retry of the AI briefing for the last checkpoint that shipped a directory. It runs in the next idle window.' },
     list: { type: 'boolean', description: 'List the handles archived in this session, newest first, one line each. Use it when a card handle was lost.' },
     grep: { type: 'string', description: 'Literal text to find inside one handle (case-insensitive). Use together with id.' },
     before: { type: 'integer', description: 'Context lines before each grep match. Defaults to 2, maximum 10.' },
@@ -66,6 +68,8 @@ export interface RecallArgs {
   status?: boolean
   /** List this session's handles instead of returning a page. */
   list?: boolean
+  /** Queue a briefing retry: only `summary` is accepted. */
+  retry?: string
   /** Literal, case-insensitive text to locate inside one handle. */
   grep?: string
   before?: number
@@ -228,9 +232,10 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
   // like pagination doing nothing, so a second entry key is an explicit error.
   const hasId = typeof args.id === 'string' && args.id.length > 0
   const hasQuery = typeof args.query === 'string' && args.query.length > 0
-  const entries = [hasId, hasQuery, args.status === true, args.list === true].filter(Boolean).length
+  const hasRetry = args.retry === 'summary'
+  const entries = [hasId, hasQuery, args.status === true, args.list === true, hasRetry].filter(Boolean).length
   if (entries > 1) {
-    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass exactly one of: id, query, status, list.' }
+    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass exactly one of: id, query, status, list, retry.' }
   }
   // grep and its context knobs address one handle; without an id there is
   // nothing to search, and the generic message would hide that.
@@ -239,6 +244,21 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
   }
   if (entries === 0) {
     return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass one of: id (a handle), query (keywords), status (zone report) or list (recent handles).' }
+  }
+  if (hasRetry) {
+    // The retry runs in the next idle window: a checkpoint is a surface write,
+    // and surface writes do not happen mid-turn.
+    const queued = requestSummaryRetry(sessionId)
+    return {
+      kind: 'retry',
+      id: '',
+      lines: 0,
+      totalLines: 0,
+      truncated: false,
+      text: queued
+        ? 'Briefing retry queued. It runs in the next idle window and replaces the checkpoint that shipped a directory; nothing else is needed.'
+        : 'No checkpoint in this session is waiting for a briefing retry.',
+    }
   }
   if (typeof args.id === 'string' && args.id.length > 0) {
     const resolved = resolveHandle(registry, sessionId, args.id)
@@ -291,6 +311,14 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
     const requestContext = (sessionView as { requestContext?: () => Record<string, unknown> } | undefined)?.requestContext?.() ?? {}
     const lines = [
       `folds applied=${stats['folds_applied'] ?? 0} declined=${stats['folds_declined'] ?? 0} forced=${stats['folds_forced'] ?? 0} aggregate=${stats['folds_aggregate_mode'] ?? 0} summarised=${stats['folds_summarised'] ?? 0}`,
+      `speculation started=${stats['fold_speculation_started'] ?? 0} committed=${stats['fold_speculation_committed'] ?? 0} discarded=${stats['fold_speculation_discarded'] ?? 0} failed=${stats['fold_speculation_failed'] ?? 0} wasted tokens (est)=${Math.round(Number(stats['fold_speculation_wasted_tokens'] ?? 0))} retried=${stats['fold_summary_retried'] ?? 0}`,
+      (() => {
+        const state = pendingState(sessionId)
+        const parts = [`pending=${state.state ?? 'none'}`]
+        if (state.retryReady) parts.push('retry=available')
+        if (state.retryQueued) parts.push('retry=queued')
+        return parts.join(' ')
+      })(),
       `saved tokens (est)=${Math.round(Number(stats['fold_saved_tokens_est'] ?? 0))} checkpoint tokens (est)=${Math.round(Number(stats['folded_tokens_est'] ?? 0))} sidecar tokens (est)=${Math.round(Number(stats['fold_sidecar_tokens_est'] ?? 0))}`,
       `objects=${store.countObjects()}  archive=${(store.archiveBytes() / 1048576).toFixed(1)}MB`,
       // Echo the values the seams actually read. Without this a settings write

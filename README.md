@@ -58,6 +58,17 @@ Zone 3  受保护尾区（最近 N 轮 ∪ 保底 token）            永不折�
 - **T1 → T2 递归血缘**：每个冻结块在 `block_members` 表中记录其覆盖的所有 `seq`、对象哈希与子块 ID，支持相邻 T1 块合并为 T2，并可递归展开回全部原始事件。
 - **Zone 1 巩固（Consolidation）**：当 Zone 1 历史 checkpoint 总 token 超过 `fold.consolidateTokens`（按红线 15% 封顶）时，下一次折页会顺带吸收旧 checkpoint，将其折叠为单行指针（旧块标记为 `merged_into`，血缘仍完整可查）。
 
+### 3.1 轮内投机、轮末落地（Speculative Fold）
+
+折页本身只在一轮结束时提交——但它要等的那个模型调用，被提前到了**这一轮还在跑工具的时候**：
+
+- 工具调用期间，插件用 `session/event` 观察（不挂在工具返回的关键路径上），每 4 条工具结果探一次门控；
+- 门控通过后**把区间钉死**在当前 Zone 2 上，构建真实转录并发出摘要请求，结果挂在内存里（`pending`），**不写 surface**；
+- 这一轮结束（agent 回到 idle）时，若摘要已就绪就**零模型调用直接提交**；还在跑就等它，窗口被收回也不取消请求，留给下一轮；
+- 提交前用 `foldCostTokens = 0` 再复核一次经济性（摘要已是沉没成本），仍不划算就丢弃并计入 `fold_speculation_discarded`。
+
+被钉死的区间是**已沉降的过去**（热区永不入内），surface 又是 append-only，所以这份摘要不会过期。代价是：`ctx_recall({ status: true })` 里现在能看到投机命中率与浪费量。
+
 ### 4. CADOC 缓存经济学门控与溢出兜底
 
 普通空闲维护窗口（`agent/status = idle`）下，插件用 **CADOC** 公式判断本次折页是否划算：
