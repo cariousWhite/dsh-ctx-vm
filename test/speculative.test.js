@@ -259,3 +259,22 @@ test('force skips the economic gate that would otherwise reject the fold', async
     h.cleanup()
   }
 })
+
+test('a forced fold survives the last-chance check that would drop an automatic one', async () => {
+  resetPending()
+  // Same unreachable gate: the pending has to carry "a human asked for this"
+  // through to the commit, or the tool looks broken for no stated reason.
+  const h = harness(proseScenario(), { cadoc: { minBatchTokens: 10_000_000, residualTurns: 1 } })
+  try {
+    const queued = await runFoldTool({ ...h.deps, llm: summarisingLlm() }, h.session, { force: true })
+    assert.equal(queued.queued, true)
+    assert.equal(getPending('s1')?.forced, true)
+    const plan = await consumePendingFold(h.deps, h.session, undefined)
+    assert.ok(plan !== undefined, 'the forced fold commits')
+    assert.equal(h.registry.get('s1').stats()['folds_applied'], 1)
+    assert.equal(h.registry.get('s1').stats()['fold_speculation_discarded'] ?? 0, 0)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})

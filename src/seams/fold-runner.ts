@@ -733,7 +733,10 @@ function commitPendingFold(
     rotCeiling: ceiling,
     minBatchTokens: deps.config.cadoc.minBatchTokens,
   })
-  if (!verdict.fire && deps.config.cadoc.enabled) {
+  // A fold a human asked for is not subject to the last-chance economy check:
+  // they already saw the price and the answer, and silently dropping it would
+  // look exactly like the tool not working. Automatic briefings still get it.
+  if (!entry.forced && !verdict.fire && deps.config.cadoc.enabled) {
     store.bumpStat('fold_speculation_discarded')
     store.bumpStat('fold_speculation_wasted_tokens', entry.costTokens)
     deps.log.info(`speculative fold dropped at the last check (${verdict.reason}); saved ${Math.round(verdict.netBenefit)}`)
@@ -823,7 +826,7 @@ export async function runFoldTool(
     return { text: lines.join('\n'), queued: false }
   }
 
-  const entry = beginPending(id, prepared.draft)
+  const entry = beginPending(id, prepared.draft, options.force === true)
   if (entry === undefined) {
     lines.push('排队失败：本会话已有 pending。')
     return { text: lines.join('\n'), queued: false }

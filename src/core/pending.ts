@@ -23,6 +23,8 @@ export type PendingState = 'running' | 'ready' | 'failed'
 /** One in-flight or ready briefing. */
 export interface PendingFold {
   readonly sessionId: string
+  /** True when a human asked for this fold: the last re-check must not veto it. */
+  readonly forced: boolean
   draft: FoldDraft
   state: PendingState
   summary?: string
@@ -52,7 +54,7 @@ const retryRequests = new Map<string, string>()
 const failures = new Map<string, string>()
 
 /** Create the entry for a session; refuses when one already exists. */
-export function beginPending(sessionId: string, draft: FoldDraft): PendingFold | undefined {
+export function beginPending(sessionId: string, draft: FoldDraft, forced = false): PendingFold | undefined {
   if (pending.has(sessionId)) return undefined
   let settle: () => void = () => {}
   const settled = new Promise<void>((resolve) => {
@@ -60,6 +62,7 @@ export function beginPending(sessionId: string, draft: FoldDraft): PendingFold |
   })
   const entry: PendingFold = {
     sessionId,
+    forced,
     draft,
     state: 'running',
     costTokens: 0,
