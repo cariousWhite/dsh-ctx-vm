@@ -315,7 +315,6 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   // is an error on every API, not a way to turn summaries off.
   const wantsSummary =
     prepared.draft.mode === 'aggregate' &&
-    deps.config.fold.summaryMaxTokens > 0 &&
     llm !== undefined &&
     context?.provider !== undefined &&
     context.model !== undefined
@@ -328,7 +327,8 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
     // Charge the *expected* output, not the anti-truncation ceiling: with the
     // full 2000-token ceiling a 128k session needed ~125k tokens saved before a
     // summary was ever affordable, so the sidecar never ran on real sessions.
-    const estCost = estInput + Math.min(deps.config.fold.summaryMaxTokens, 1000) * 3
+    // Expected output, not a ceiling: the instruction asks for 300-500 tokens.
+    const estCost = estInput + 600 * 3
     const grossEarning = deps.config.cadoc.residualTurns * prepared.evaluation.savedTokensPerTurn * deps.config.cadoc.cachePriceRatio
     if (estCost > grossEarning * 0.25) {
       prepared.store.bumpStat('folds_summary_too_expensive')
@@ -338,7 +338,10 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
         provider: String(context.provider),
         model: String(context.model),
         digest,
-        maxTokens: deps.config.fold.summaryMaxTokens,
+        // A runaway guard, not a budget: the instruction asks for 300-500 tokens
+        // and no honest answer reaches this. Raising it removed the case where a
+        // good summary was cut mid-sentence at 3000 and thrown away.
+        maxTokens: 8_000,
         sessionId: String(session.id),
       })
       const result = await runSidecar(llm as SidecarLlm, options, SIDECAR_TIMEOUT_MS, signal)
@@ -352,7 +355,7 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
         const shadowedTokens = prepared.projection.snapshot.nodes
           .filter((node) => shadowed.has(node.seq))
           .reduce((total, node) => total + node.estTokens, 0)
-        const cap = Math.min(Math.round(shadowedTokens * 0.4), deps.config.fold.summaryMaxTokens)
+        const cap = Math.round(shadowedTokens * 0.4)
         summary = capSummary(text, cap)
         costTokens = estCost
       } else {

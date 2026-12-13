@@ -192,9 +192,9 @@ test('a heavy fold uses the llm summary when it is affordable', async () => {
 })
 
 test('a failed summary falls back to the deterministic directory', async () => {
-  // 600 keeps the sidecar affordable under the (now honest) cost estimate:
-  // `summaryMaxTokens * 3` replaced the old hard-coded `min(x, 600) * 3`.
-  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2, summaryMaxTokens: 600 }, cadoc: { minBatchTokens: 100, residualTurns: 400 } })
+  // The cost estimate now charges a fixed expected output, so the sidecar stays
+  // affordable on this fixture without tuning a cap that no longer exists.
+  const h = harness(bigScenario(true), { fold: { apply: true, maxIndexTokens: 10, minMessages: 2 }, cadoc: { minBatchTokens: 100, residualTurns: 400 } })
   const llm = {
     async *stream() {
       yield { type: 'finish', reason: { kind: 'error' } }

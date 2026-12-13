@@ -81,7 +81,6 @@ export interface FoldConfig {
   /** Fewer messages than this are not worth an index. */
   minMessages: number
   /** Output budget of the optional fold summary. */
-  summaryMaxTokens: number
   /** Zone 1 above this many tokens is absorbed by the next fold. */
   consolidateTokens: number
 }
@@ -156,7 +155,6 @@ const ConfigSchema = Schema.object({
     apply: Schema.boolean().default(false).volatile(),
     maxIndexTokens: positiveInt(1200),
     minMessages: positiveInt(3),
-    summaryMaxTokens: positiveInt(2000).volatile(),
     consolidateTokens: positiveInt(24_000).volatile(),
   }),
 }) as unknown as Schema<CtxVmConfig>

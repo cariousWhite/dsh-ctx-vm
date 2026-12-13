@@ -77,7 +77,7 @@ Zone 3  受保护尾区（最近 N 轮 ∪ 保底 token）            永不折�
 对 `aggregate` 级别的大折页，若宿主提供了 `llm` 服务且满足成本预算（预估侧链成本 ≤ 未来缓存节省毛收益的 25%），插件会复用当前会话的 provider/model 发起独立侧链请求，生成六段式结构化摘要：
 
 - 首段置顶 `## Standing State`（记录长期子代理、环境约定等跨轮持久状态），并无条件附加确定性自动提取底账，避免折页后遗忘长期协作状态；
-- 若侧链不可用、超时、返回空内容、超预算，或 `fold.summaryMaxTokens` 设为 `0`，**静默无缝退回确定性逐轮目录**（有 2000 token 上限防膨胀）。
+- 若侧链不可用、超时、返回空内容或超预算，**静默无缝退回确定性逐轮目录**。摘要没有可调上限：指令要求 300–500 token，API 侧只留一个 8000 的失控阀门（原先 3000 的预算会把一份正常摘要从中间切断，然后整份丢弃）。
 
 ### 6. 精确取回与状态观测（`ctx_recall`）
 
@@ -191,7 +191,6 @@ npm test      # 可选：157 条测试
 | 分组 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `fold` | `fold.apply` | `boolean` | `false` | 启用自动折页与窗口溢出兜底（唯一会写会话日志的开关） |
-| `fold` | `fold.summaryMaxTokens` | `number` | `2000` | 侧链语义摘要输出预算；设为 `0` 关闭侧链，仅用确定性目录 |
 | `fold` | `fold.consolidateTokens` | `number` | `24000` | Zone 1 账本超过此 token 后，下次折页顺带巩固旧 checkpoint |
 | `zone` | `zone.tailTurns` | `number` | `2` | 尾区（Zone 3）最少保护的最近轮数 |
 | `zone` | `zone.retainTokens` | `number` | `32000` | 尾区保底 token 下限（与 `tailTurns` 取并集，按红线自动封顶） |

@@ -175,7 +175,7 @@ export function sidecarInstruction(events: readonly ProjectEvent[]): string {
  * fold once dropped the name of a long-running reviewer agent, and the next turn
  * spawned a duplicate of it.
  */
-export function foldSummaryInstruction(maxTokens: number): string {
+export function foldSummaryInstruction(): string {
   return [
     'You are compressing the transcript below, which is about to leave the context window.',
     'Write a briefing for the assistant that will continue this work. Use exactly these six sections, in this order:',
@@ -186,14 +186,14 @@ export function foldSummaryInstruction(maxTokens: number): string {
     '## Errors & Fixes — what broke, the exact error text or code, and what fixed it.',
     '## Open Work — what is unfinished or next.',
     'Rules: be terse; keep exact identifiers verbatim (paths, symbols, numbers, error codes); never invent; no preamble;',
-    `if a section is empty write "none"; stay under ${maxTokens} tokens.`,
+    'if a section is empty write "none". Be brief: aim for 300-500 tokens and never exceed 600;',
     '',
     'Transcript:',
   ].join('\n')
 }
 
 /** Default instruction, for callers that do not tune the budget. */
-export const FOLD_SUMMARY_INSTRUCTION = foldSummaryInstruction(2000)
+export const FOLD_SUMMARY_INSTRUCTION = foldSummaryInstruction()
 
 /** Inputs to {@link buildFoldSummaryOptions}. */
 export interface FoldSummaryInput {
@@ -218,7 +218,7 @@ export function buildFoldSummaryOptions(input: FoldSummaryInput): Record<string,
   return {
     provider: input.provider,
     model: input.model,
-    messages: [{ role: 'user', content: [{ type: 'text', text: `${foldSummaryInstruction(input.maxTokens)}\n${input.digest}` }] }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: `${foldSummaryInstruction()}\n${input.digest}` }] }],
     ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
     ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
