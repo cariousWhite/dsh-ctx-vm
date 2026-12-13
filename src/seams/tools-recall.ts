@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { shortHandle } from '../core/hash.ts'
 import type { StoreRegistry } from '../core/store.ts'
 import { projectSession } from '../core/project.ts'
+import { buildSidecarOptions, runSidecar } from '../core/sidecar.ts'
 import type { Logger } from '../log.ts'
 
 /** Default page size, in lines. */
@@ -142,6 +143,20 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
   if (typeof args.id === 'string' && args.id.length > 0) {
     const resolved = resolveHandle(registry, sessionId, args.id)
     if (resolved === undefined) {
+      // The bytes existed once and were reclaimed by the size cap. Saying so beats
+      // the generic miss: otherwise the model keeps trying neighbouring handles
+      // and concludes the archive is broken.
+      const bare = args.id.replace(/^obj:/, '').toLowerCase()
+      if (args.id.startsWith('obj:') && registry.get(sessionId).isEvictedPrefix(bare)) {
+        return {
+          kind: 'evicted',
+          id: args.id,
+          lines: 0,
+          totalLines: 0,
+          truncated: false,
+          text: `"${args.id}" was reclaimed by the archive size cap (store.maxBytes). The bytes are gone; the card that named it still describes what it held. Raise store.maxBytes to keep more history.`,
+        }
+      }
       return {
         kind: 'missing',
         id: args.id,
@@ -164,7 +179,7 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
     const lines = [
       `folds applied=${stats['folds_applied'] ?? 0} declined=${stats['folds_declined'] ?? 0} forced=${stats['folds_forced'] ?? 0} aggregate=${stats['folds_aggregate_mode'] ?? 0} summarised=${stats['folds_summarised'] ?? 0}`,
       `saved tokens (est)=${Math.round(Number(stats['fold_saved_tokens_est'] ?? 0))} checkpoint tokens (est)=${Math.round(Number(stats['folded_tokens_est'] ?? 0))} sidecar tokens (est)=${Math.round(Number(stats['fold_sidecar_tokens_est'] ?? 0))}`,
-      `objects=${store.countObjects()}`,
+      `objects=${store.countObjects()}  archive=${(store.archiveBytes() / 1048576).toFixed(1)}MB`,
       // Echo the values the seams actually read. Without this a settings write
       // that never reached the running plugin looks exactly like one that did.
       ...(configView === undefined
@@ -246,7 +261,59 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
     execute: async (args: unknown, exec: { agent?: { session?: { id: unknown } } }): Promise<RecallValue> => {
       const session = exec.agent?.session
       if (session === undefined) throw new Error('ctx_recall requires an owning agent session')
-      return recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
+      const run = (query: string): RecallValue =>
+        recall(deps.registry, String(session.id), { ...((args ?? {}) as RecallArgs), query }, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
+      const value = recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
+      // A lexical index answers identifiers perfectly and concepts badly. Only a
+      // zero-hit search is worth one small side request: a hit already succeeded,
+      // and a wrong expansion would cost more than the miss.
+      const asked = (args ?? {}) as RecallArgs
+      if (value.kind !== 'search' || value.lines !== 0 || deps.getLlm === undefined || typeof asked.query !== 'string') return value
+      if (deps.registry.get(String(session.id)).countObjects() === 0) return value
+      const llm = deps.getLlm() as { stream(options: Record<string, unknown>): AsyncIterable<unknown> } | undefined
+      if (llm === undefined) return value
+      const expanded = await expandQuery(llm, session, asked.query)
+      if (expanded === undefined) return value
+      const retry = run(expanded)
+      if (retry.kind !== 'search' || retry.lines === 0) return value
+      return { ...retry, text: `(expanded from "${asked.query}" to "${expanded}")\n${retry.text}` }
     },
   })
+}
+
+/** Expansion budget: short enough to sit inside an ordinary tool call. */
+const EXPAND_TIMEOUT_MS = 3_000
+
+/**
+ * Rewrite a query that matched nothing into a few lexical alternatives.
+ *
+ * Silent by construction: a timeout, a refusal, a provider error or an unusable
+ * answer all degrade to the original empty result, because a failed expansion must
+ * never be worse than having not tried.
+ */
+async function expandQuery(
+  llm: { stream(options: Record<string, unknown>): AsyncIterable<unknown> },
+  session: unknown,
+  query: string,
+): Promise<string | undefined> {
+  const context = (session as { requestContext?: () => Record<string, unknown> } | undefined)?.requestContext?.() ?? {}
+  const provider = context['provider']
+  const model = context['model']
+  if (provider === undefined || model === undefined) return undefined
+  try {
+    const options = buildSidecarOptions({
+      provider: String(provider),
+      model: String(model),
+      prefix: [],
+      instruction: `Rewrite the search below into 3-6 alternative search terms for a lexical index. Output the terms on one line, space separated, no explanation. Keep identifiers verbatim and add both Chinese and English wording where both are plausible.\n${query}`,
+      maxTokens: 80,
+    })
+    // Its own short deadline: a search must not inherit the fold sidecar's 15s.
+    const result = await runSidecar(llm, options, EXPAND_TIMEOUT_MS)
+    if (!result.ok) return undefined
+    const term = result.text.replace(/\s+/g, ' ').trim()
+    return term.length === 0 || term.length > 400 ? undefined : term
+  } catch {
+    return undefined
+  }
 }

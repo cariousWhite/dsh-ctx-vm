@@ -31,7 +31,10 @@ quotes the head, the tail, error-like lines and a JSON shape, and names an
 - Frozen ledger blocks are immutable history. Never ask to expand them in place —
   quote from the archive with \`ctx_recall({ id })\` or search it with
   \`ctx_recall({ query })\`.
-- A card's \`… N lines omitted …\` is real: those lines live only in the archive.`
+- A card shows only its head, its tail and error-like lines. Anything inside
+  \`… N lines omitted …\` was never in this conversation: before stating a detail
+  the card does not literally print — a path, a constant, a line number, an exact
+  error — call \`ctx_recall\` instead of guessing.`
 
 /** Hash used by the stability test and by `/ctx-vm`. */
 export function protocolHash(): string {

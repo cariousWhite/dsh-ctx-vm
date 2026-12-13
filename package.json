@@ -13,13 +13,16 @@
     "url": "https://github.com/cariousWhite/dsh-ctx-vm/issues"
   },
   "keywords": [
+    "dsh-plugin",
     "dsh",
     "deepseek-harness",
     "cordis",
     "plugin",
     "context",
+    "context-compression",
     "prompt-cache",
-    "compaction"
+    "compaction",
+    "token-saving"
   ],
   "engines": {
     "node": ">=22"

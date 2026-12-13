@@ -54,6 +54,20 @@ export interface GateVerdict {
 }
 
 /**
+ * How many more times the folded prefix is expected to be reused.
+ *
+ * A configured value wins. `0` means auto: a session that has already run N
+ * requests has outlived N rounds of doubt, so half of the observed run is a
+ * conservative horizon. Measuring the gap between folds instead would feed the
+ * fold rate back into its own input and oscillate; a cumulative request count
+ * cannot, and it costs no storage.
+ */
+export function effectiveResidualTurns(configured: number, requests: number): number {
+  if (configured > 0) return configured
+  return Math.max(12, Math.min(32, Math.round(requests * 0.5)))
+}
+
+/**
  * Net benefit of folding, in fresh-input-token equivalents.
  * Positive means the fold pays for itself.
  */

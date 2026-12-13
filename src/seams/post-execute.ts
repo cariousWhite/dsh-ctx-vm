@@ -89,8 +89,21 @@ function withText(decision: Extract<PostToolDecision, { kind: 'accept' }>, text:
 }
 
 /** One-line tombstone for a read whose bytes are still above in the context. */
-export function unchangedNotice(path: string, hash: string, bytes: number, lines: number): string {
-  return `[ctx-vm] unchanged: ${path} — ${bytes} bytes / ${lines} lines, sha256:${shortHandle(hash, 12)}. Identical content is already in the context above; nothing new to read.`
+export function unchangedNotice(path: string, hash: string, bytes: number, lines: number, sample = ''): string {
+  // The sample matters: a model that re-reads a file 40 turns later usually wants
+  // the lines back inside its recency window, not a pointer to turn 3. Three lines
+  // keep that cheap while still anchoring the edit.
+  const head = sample.length === 0 ? '' : `\nfirst lines:\n${sample}`
+  return `[ctx-vm] unchanged: ${path} — ${bytes} bytes / ${lines} lines, sha256:${shortHandle(hash, 12)}. Identical content is already in the context above; nothing new to read. To bring the bytes back into the recent window, read a different range (\`offset\`/\`limit\`) — that always materializes.${head}`
+}
+
+/** First lines of a file, clipped, for the tombstone sample. */
+export function sampleLines(text: string, count: number): string {
+  return text
+    .split('\n')
+    .slice(0, count)
+    .map((line) => (line.length > 120 ? `${line.slice(0, 117)}...` : line))
+    .join('\n')
 }
 
 /** Applied when a file changed but its previous version is still resident. */
@@ -148,7 +161,7 @@ export function applyDedupe(
     if (!resident) return undefined
     store.bumpStat('dedupe_hits')
     store.bumpStat('dedupe_bytes_saved', bytes)
-    return { kind: 'unchanged', notice: unchangedNotice(path, hash, bytes, countLines(text)) }
+    return { kind: 'unchanged', notice: unchangedNotice(path, hash, bytes, countLines(text), sampleLines(text, 3)) }
   }
   if (resident) return { kind: 'changed', notice: changedNotice(path, previous.bytes, bytes, countLines(text)) }
   return undefined
@@ -178,6 +191,9 @@ export function applyObjectify(
   if (bytes < rules.minBytes) return undefined
 
   const object = store.putObject({ kind: `tool:${tool}`, media: 'text/plain', body: Buffer.from(text, 'utf8'), text })
+  // Keep the archive bounded. One SUM over an index is cheap; the expensive part
+  // (unlinking ~10% of the archive) only runs once the high watermark is crossed.
+  store.gc(config.store, object.hash)
   const card = renderObjectCard(
     { tool, argsLabel: summarizeArgs(args), text, bytes: object.bytes, lines: object.lines, hash: object.hash },
     { headLines: rules.headLines, tailLines: rules.tailLines, errorFrames: rules.errorFrames, maxLineChars: 160 },

@@ -312,6 +312,122 @@ export class CtxStore {
   }
 
   /** Archive bytes and return the content address. Idempotent and shared. */
+  /** Sum of the live objects' bytes, from the index rather than the filesystem. */
+  archiveBytes(): number {
+    const row = this.db.prepare('SELECT COALESCE(SUM(bytes), 0) AS total FROM objects').get() as { total: number }
+    return Number(row.total)
+  }
+
+  /**
+   * Size-cap eviction, oldest first. Not a TTL.
+   *
+   * The archive is content-addressed and otherwise grows without a bound: one
+   * real session reached 3,611 objects and 86 MB. Two watermarks keep the cost
+   * amortized — nothing happens below `highWatermark` (0.9 of the cap), crossing
+   * it evicts until usage is back under `lowWatermark` (0.8), so a session that
+   * writes constantly pays for eviction once per 10% of the cap instead of on
+   * every object.
+   *
+   * An evicted object's handle stops resolving. That is deliberate: the card
+   * still names it, and `ctx_recall` answers "evicted by the size cap" instead of
+   * pretending the bytes are there.
+   */
+  gc(policy: { maxBytes: number; highWatermark: number; lowWatermark: number }, protectHash?: string): {
+    evicted: number
+    freedBytes: number
+    totalBytes: number
+  } {
+    const cap = Math.floor(policy.maxBytes)
+    if (!Number.isFinite(cap) || cap <= 0) return { evicted: 0, freedBytes: 0, totalBytes: this.archiveBytes() }
+    // A low watermark at or above the high one would evict nothing and leave the
+    // archive permanently over the cap, charging a full table scan on every write.
+    const high = Math.floor(cap * policy.highWatermark)
+    const target = Math.min(Math.floor(cap * policy.lowWatermark), high - 1)
+    // Cheap read-only check on the common path: gc runs after every archived
+    // object, and most calls must cost one aggregate, not a write transaction.
+    if (this.archiveBytes() <= high) return { evicted: 0, freedBytes: 0, totalBytes: this.archiveBytes() }
+
+    this.db.exec('CREATE TABLE IF NOT EXISTS evicted_objects (hash TEXT PRIMARY KEY, evicted_at INTEGER NOT NULL)')
+    const dropObject = this.db.prepare('DELETE FROM objects WHERE hash = ?')
+    const dropOwner = this.db.prepare('DELETE FROM session_objects WHERE hash = ?')
+    const dropRead = this.db.prepare('DELETE FROM read_ledger WHERE handle = ?')
+    const remember = this.db.prepare('INSERT OR IGNORE INTO evicted_objects(hash, evicted_at) VALUES(?, ?)')
+    // The FTS table only exists when FTS5 was available at open time. Probing once
+    // is cheaper than threading the flag through, and keeps this method usable on
+    // a store built without the index.
+    let dropFts: ReturnType<CtxStore['db']['prepare']> | undefined
+    try {
+      dropFts = this.db.prepare("DELETE FROM fts WHERE ref_kind = 'object' AND ref_id = ?")
+    } catch {
+      dropFts = undefined
+    }
+
+    let evicted = 0
+    let freedBytes = 0
+    let total = 0
+    const gone: string[] = []
+    // Immediate: this takes the write lock up front instead of failing halfway
+    // through the lock upgrade when two processes evict at once.
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      total = this.archiveBytes()
+      const rows = this.db.prepare('SELECT hash, bytes FROM objects ORDER BY created_at ASC, hash ASC').all() as Array<{
+        hash: string
+        bytes: number
+      }>
+      for (const row of rows) {
+        if (total <= target) break
+        // The object just written must survive the eviction it may have triggered.
+        if (protectHash !== undefined && row.hash === protectHash) continue
+        dropObject.run(row.hash)
+        dropOwner.run(row.hash)
+        dropRead.run(`obj:${shortHandle(row.hash, 16)}`)
+        if (dropFts !== undefined) {
+          try {
+            dropFts.run(row.hash)
+          } catch {
+            // An FTS row that was never indexed is not an error.
+          }
+        }
+        remember.run(row.hash, Date.now())
+        total -= Number(row.bytes)
+        freedBytes += Number(row.bytes)
+        evicted++
+        gone.push(row.hash)
+      }
+      this.db
+        .prepare('INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + CAST(excluded.v AS INTEGER) AS TEXT)')
+        .run('gc_evicted_total', String(evicted))
+      this.db.prepare('INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run('gc_at', String(Date.now()))
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    // Files go after the index commits: an unlink failure leaves an orphan file
+    // that costs nothing but disk, while the reverse would leave a row promising
+    // bytes that are already gone.
+    for (const hash of gone) {
+      try {
+        unlinkSync(this.objectPath(hash))
+      } catch {
+        // Already gone, or held by another process; the index is authoritative.
+      }
+    }
+    return { evicted, freedBytes, totalBytes: total }
+  }
+
+  /** Whether a handle names an object the size cap already reclaimed. */
+  isEvictedPrefix(prefix: string): boolean {
+    if (prefix.length < 8) return false
+    try {
+      const row = this.db.prepare('SELECT 1 AS hit FROM evicted_objects WHERE substr(hash, 1, ?) = ? LIMIT 1').get(prefix.length, prefix)
+      return row !== undefined
+    } catch {
+      return false
+    }
+  }
+
   putObject(entry: { kind: string; media: string; body: Uint8Array; text: string }): ObjectRecord {
     const hash = sha256Hex(entry.body)
     const bytes = entry.body.byteLength

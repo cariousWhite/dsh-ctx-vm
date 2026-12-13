@@ -86,6 +86,22 @@ export interface FoldConfig {
 }
 
 /** Full plugin configuration. */
+/**
+ * Archive size cap.
+ *
+ * A cap, not a TTL: the newest objects are the ones a fold is most likely to cite
+ * again, and a session that runs for a week should not lose its tail because of a
+ * calendar rule.
+ */
+export interface StoreConfig {
+  /** Hard bound for the local archive, in bytes. 0 disables eviction. */
+  maxBytes: number
+  /** Fraction of the cap at which eviction starts. */
+  highWatermark: number
+  /** Fraction eviction brings usage back down to. */
+  lowWatermark: number
+}
+
 export interface CtxVmConfig {
   enabled: boolean
   /** Override the archive directory; defaults to `<DSH_HOME>/dsh-ctx-vm`. */
@@ -95,6 +111,7 @@ export interface CtxVmConfig {
   dedupe: DedupeConfig
   mcpGateway: McpGatewayConfig
   cadoc: CadocConfig
+  store: StoreConfig
   zone: ZoneConfig
   fold: FoldConfig
 }
@@ -133,12 +150,18 @@ const ConfigSchema = Schema.object({
     enabled: Schema.boolean().default(false),
   }),
 
+  store: Schema.object({
+    maxBytes: Schema.number().default(1_073_741_824).min(0).volatile(),
+    highWatermark: Schema.number().default(0.9).min(0.1).max(0.99).volatile(),
+    lowWatermark: Schema.number().default(0.8).min(0.05).max(0.98).volatile(),
+  }),
   cadoc: Schema.object({
     enabled: Schema.boolean().default(true),
     cachePriceRatio: Schema.number().default(0.02).min(0).max(1).volatile(),
     cacheWriteRatio: Schema.number().default(1).min(0).max(4),
     inputPricePerMTok: Schema.number().default(0.27).min(0),
-    residualTurns: positiveInt(12).volatile(),
+    // 0 means auto: derive the horizon from the session's own request count.
+    residualTurns: Schema.number().default(12).min(0).volatile(),
     absoluteRotCap: positiveInt(250_000).volatile(),
     contextWindowRatio: Schema.number().default(0.45).min(0.05).max(1).volatile(),
     foldCostTokens: positiveInt(1500),

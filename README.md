@@ -109,19 +109,30 @@ Zone 3  受保护尾区（最近 N 轮 ∪ 保底 token）            永不折�
 - Node.js `>= 22`（需支持内置 `node:sqlite` 与 FTS5）
 - DeepSeek Harness `0.2.2` 及以上版本
 
+| DSH 版本 | 状态 | 说明 |
+| --- | --- | --- |
+| `0.2.2` – `0.2.x` | 已验证 | 开发与验收所用的版本线 |
+| `0.3.x`（Developer Preview） | 未验证 | 上游 README 明示会有破坏性变更。本插件依赖事件钩子的执行顺序与 `surfaceOp: replace` 的语义，升级后请先 `npm test` 再启用折页 |
+
 ### 1. 一条命令安装（推荐）
 
-DSH 的插件安装框接受 git 简写。打开 **插件 → 添加插件**，输入：
+DSH 的插件安装框接受包名。打开 **插件 → 添加插件**，输入：
 
 ```text
 dsh-ctx-vm
+```
+
+命令行等价写法（`<profile>` 换成你的 profile 名，常见是 `desktop` 或 `web`）：
+
+```sh
+dsh plugin --profile <profile> add dsh-ctx-vm
 ```
 
 ### 2. 本地安装（开发用）
 
 ```sh
 npm install   # prepare 会自动构建 lib/
-npm test      # 可选：157 条测试
+npm test      # 可选：167 条测试
 ```
 
 然后任选一种方式：
@@ -202,6 +213,9 @@ npm test      # 可选：157 条测试
 | `objectify` | `objectify.enabled` | `boolean` | `true` | 是否在诞生点将大工具输出外置为对象卡片 |
 | `objectify` | `objectify.minBytes` | `number` | `4096` | 触发外置的最小字节数 |
 | `objectify` | `objectify.exemptReadMaxBytes` | `number` | `8192` | 首次 `read` 保持原文内联的字节上限 |
+| `store` | `store.maxBytes` | `number` | `1073741824` | 本地归档容量上限（1 GB）。`0` 关闭回收 |
+| `store` | `store.highWatermark` | `number` | `0.9` | 用量越过上限的这个比例才开始清理 |
+| `store` | `store.lowWatermark` | `number` | `0.8` | 清理把用量压回到的这个比例（900MB → 800MB，按最老优先） |
 | `dedupe` | `dedupe.enabled` | `boolean` | `true` | 是否拦截未修改文件的重复读取 |
 | `logging` | `logging` | `enum` | `error` | 日志级别：`silent` \| `error` \| `info` \| `debug` |
 

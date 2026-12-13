@@ -14,7 +14,7 @@ import type { TrackerRegistry } from '../state.ts'
 import { SIDECAR_TIMEOUT_MS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens, truncateToTokens } from '../core/tokens.ts'
 import { captureBaseline, commitFold, materializeFold, planFoldDraft, renderFoldAggregate } from '../core/fold.ts'
-import { evaluateGate, baseHeavy } from '../core/gate.ts'
+import { evaluateGate, baseHeavy, effectiveResidualTurns } from '../core/gate.ts'
 import { evaluateReplace } from '../core/planner.ts'
 import { projectSession, textOfEvent, type ProjectEvent } from '../core/project.ts'
 import { rotCeiling } from '../core/usage.ts'
@@ -145,7 +145,7 @@ function prepare(deps: FoldRunnerDeps, session: FoldableSession, force = false, 
     projection.snapshot,
     { startIndex, endIndex, replacementTokens: draft.estimatedTokens, sidechainCostTokens: 0 },
     { cacheReadRatio: deps.config.cadoc.cachePriceRatio, cacheWriteRatio: deps.config.cadoc.cacheWriteRatio },
-    deps.config.cadoc.residualTurns,
+    effectiveResidualTurns(deps.config.cadoc.residualTurns, tracker.usage.requests),
   )
   if (!evaluation.valid) {
     store.bumpStat('folds_skipped_invalid')
@@ -260,6 +260,7 @@ export function foldOnce(deps: FoldRunnerDeps, session: FoldableSession, signal?
   const prepared = prepare(deps, session, options?.force === true, options?.overrides)
   if (prepared === undefined) return undefined
   const plan = materializeFold(session, prepared.draft, (event) => archiveEvent(prepared.store, event))
+  prepared.store.gc(deps.config.store)
   if (plan === undefined) {
     prepared.store.bumpStat('folds_skipped_archive')
     return undefined
@@ -329,10 +330,13 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
     // summary was ever affordable, so the sidecar never ran on real sessions.
     // Expected output, not a ceiling: the instruction asks for 300-500 tokens.
     const estCost = estInput + 600 * 3
-    const grossEarning = deps.config.cadoc.residualTurns * prepared.evaluation.savedTokensPerTurn * deps.config.cadoc.cachePriceRatio
-    if (estCost > grossEarning * 0.25) {
+    const grossEarning = effectiveResidualTurns(deps.config.cadoc.residualTurns, prepared.tracker.usage.requests) * prepared.evaluation.savedTokensPerTurn * deps.config.cadoc.cachePriceRatio
+    // The sidecar is worth 40% of the fold's expected earning, not 25%: at 25% a
+    // fold had to save ~180k tokens before a summary was affordable, so 10 of 12
+    // aggregate folds ran on the deterministic directory alone.
+    if (estCost > grossEarning * 0.4) {
       prepared.store.bumpStat('folds_summary_too_expensive')
-      deps.log.debug(`summary skipped: est cost ${Math.round(estCost)} > ${Math.round(grossEarning * 0.25)}`)
+      deps.log.debug(`summary skipped: est cost ${Math.round(estCost)} > ${Math.round(grossEarning * 0.4)}`)
     } else {
       const options = buildFoldSummaryOptions({
         provider: String(context.provider),
@@ -369,6 +373,9 @@ async function foldOnceAsyncInner(deps: FoldRunnerDeps, session: FoldableSession
   }
 
   const plan = materializeFold(session, prepared.draft, (event) => archiveEvent(prepared.store, event), summary === undefined ? undefined : { summary })
+  // Folding is a bulk writer too: with objectify off it is the only one, so a cap
+  // enforced solely in the tool seam would never apply to it.
+  prepared.store.gc(deps.config.store)
   if (plan === undefined) {
     prepared.store.bumpStat('folds_skipped_archive')
     return undefined

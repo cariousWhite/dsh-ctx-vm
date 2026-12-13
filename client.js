@@ -16,19 +16,20 @@ window.__ModuleLoader__.load({
     /** Volatile fields, in reading order: [path, label, kind, hint, options]. */
     const FIELDS = [
       [['fold', 'apply'], '启用折页', 'boolean', '唯一允许写入会话日志的开关'],
-      [['fold', 'summaryMaxTokens'], '侧链摘要上限', 'number', 'token；越大越完整，成本越高'],
       [['fold', 'consolidateTokens'], 'Zone 1 巩固阈值', 'number', '目录超过此 token 数后并入折页'],
       [['zone', 'tailTurns'], '保护轮数', 'number', '最近 N 轮永不折叠'],
       [['zone', 'retainTokens'], '保护 token 下限', 'number', '最近内容至少保留这么多'],
       [['cadoc', 'minBatchTokens'], '最小折页批量', 'number', '低于此节省量不折页'],
       [['cadoc', 'absoluteRotCap'], '上下文腐化上限', 'number', 'token；超过即强制折页'],
       [['cadoc', 'contextWindowRatio'], '窗口占用比例', 'number', '0–1，与上限取较小值'],
-      [['cadoc', 'residualTurns'], '预期剩余轮数', 'number', '影响折页收益估算'],
+      [['cadoc', 'residualTurns'], '预期剩余轮数', 'number', '0 = 自动，按会话累计请求数推算；正数则固定'],
       [['cadoc', 'cachePriceRatio'], '缓存读价格比', 'number', '缓存读价 / 新输入价'],
       [['objectify', 'enabled'], '工具结果外置', 'boolean', '大结果换成对象卡片'],
       [['objectify', 'minBytes'], '外置字节阈值', 'number', ''],
-      [['objectify', 'minLines'], '外置行数阈值', 'number', ''],
       [['objectify', 'exemptReadMaxBytes'], 'read 免外置上限', 'number', '首次 read 保持原文的字节数'],
+      [['store', 'maxBytes'], '归档容量上限', 'number', '字节；0 关闭回收'],
+      [['store', 'highWatermark'], '清理触发水位', 'number', '越过这个比例才回收，默认 0.9'],
+      [['store', 'lowWatermark'], '清理目标水位', 'number', '回收把用量压回这个比例，默认 0.8'],
       [['dedupe', 'enabled'], '重复读拦截', 'boolean', '相同内容第二次读折叠成一行'],
       [['logging'], '日志级别', 'select', '', ['silent', 'error', 'info', 'debug']],
     ]
