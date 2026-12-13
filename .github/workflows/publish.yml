@@ -40,5 +40,5 @@ jobs:
 
       - run: npm ci
 
-      # `prepare` builds lib/, `prepublishOnly` runs the suite: 158 assertions.
+      # `prepare` builds lib/, `prepublishOnly` runs the suite: 186 assertions.
       - run: npm publish --provenance --access public
