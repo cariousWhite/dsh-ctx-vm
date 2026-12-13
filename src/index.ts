@@ -22,6 +22,7 @@ import { installSpeculativeFolds } from './seams/speculate.ts'
 import { abortPending, clearPending } from './core/pending.ts'
 import { installSessionEvents } from './seams/session-events.ts'
 import { installRecallTool } from './seams/tools-recall.ts'
+import { installFoldTool } from './seams/tools-fold.ts'
 import { installZone0 } from './seams/zone0.ts'
 import { TrackerRegistry } from './state.ts'
 
@@ -180,6 +181,16 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
             ),
           }
         },
+      })
+      // The same fold the idle hook runs, with a caller: testing a threshold is
+      // impossible, testing a tool is not.
+      installFoldTool(scope, {
+        config,
+        registry,
+        trackers,
+        log,
+        getLlm: resolveLlm,
+        diag: (text: string) => diagLine(registry.directory, text),
       })
     })
   })

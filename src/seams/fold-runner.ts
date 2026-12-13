@@ -32,7 +32,7 @@ import {
 import { capSummaryPriority, mergeSummarySections } from '../core/checkpoint.ts'
 import { captureBaseline, commitFold, materializeFold, planFoldDraft, type FoldDraft, type FoldSource } from '../core/fold.ts'
 import { renderFoldFooter, standingStateLine } from '../core/fold.ts'
-import { evaluateGate, baseHeavy, effectiveResidualTurns } from '../core/gate.ts'
+import { evaluateGate, baseHeavy, effectiveResidualTurns, netBenefit } from '../core/gate.ts'
 import { evaluateReplace } from '../core/planner.ts'
 import { projectSession, textOfEvent, type ProjectEvent } from '../core/project.ts'
 import { rotCeiling } from '../core/usage.ts'
@@ -123,6 +123,32 @@ interface PlanContext {
   tracker: ReturnType<TrackerRegistry['get']>
 }
 
+/**
+ * Why a fold did or did not happen, for the `ctx_fold` tool.
+ *
+ * The runner deliberately decides and then forgets; a caller that has to explain
+ * itself to a human needs the numbers that drove each branch, so they are copied
+ * here instead of being re-derived by a second, drifting implementation.
+ */
+export interface FoldReport {
+  reason?: string
+  totalTokens?: number
+  savedTokens?: number
+  suffixTokens?: number
+  netBenefit?: number
+  ceiling?: number
+  overheadTokens?: number
+  startSeq?: number
+  endSeq?: number
+  nodeCount?: number
+  mode?: string
+  indexTokens?: number
+  willSummarise?: boolean
+  transcriptTokens?: number
+  costTokens?: number
+  absorbed?: number
+}
+
 /** Everything decided before a byte is written. */
 interface Prepared extends PlanContext {
   projection: ReturnType<typeof projectSession>
@@ -142,12 +168,14 @@ function prepare(
   overrides?: { tailTurns?: number; retainTokens?: number },
   summarise = false,
   quiet = false,
+  report?: FoldReport,
 ): Prepared | undefined {
   const store = deps.registry.get(String(session.id))
   const baseline = captureBaseline(session)
   const tracker = deps.trackers.get(String(session.id))
   const contextWindow = session.requestContext?.()?.contextWindow ?? tracker.usage.contextWindow
   const ceiling = rotCeiling(contextWindow, deps.config.cadoc.contextWindowRatio, deps.config.cadoc.absoluteRotCap)
+  if (report !== undefined) report.ceiling = ceiling
   // Caps scale with the ceiling: on a 128k window a 32k warm band plus a 24k
   // ledger would sit on top of the rot ceiling and leave the gate with nothing
   // to do (projected can never fall below it), i.e. a permanent stall.
@@ -170,7 +198,10 @@ function prepare(
     minNodes: force ? 1 : deps.config.fold.minMessages,
     consolidateTokens: effectiveConsolidate,
   })
-  if (draft === undefined) return undefined
+  if (draft === undefined) {
+    if (report !== undefined) report.reason = 'nothing-to-fold'
+    return undefined
+  }
 
   const context = session.requestContext?.()
   const llm = deps.getLlm?.() ?? deps.llm
@@ -211,6 +242,12 @@ function prepare(
     residualTurns,
   )
   if (!evaluation.valid) {
+    if (report !== undefined) {
+      report.reason = evaluation.rejectReason ?? 'invalid range'
+      report.startSeq = draft.startSeq
+      report.endSeq = draft.endSeq
+      report.nodeCount = draft.nodeCount
+    }
     if (!quiet) {
       store.bumpStat('folds_skipped_invalid')
       deps.log.debug(`fold skipped: ${evaluation.rejectReason ?? 'invalid range'}`)
@@ -248,6 +285,21 @@ function prepare(
       minBatchTokens: deps.config.cadoc.minBatchTokens,
     })
     if (!verdict.fire && deps.config.cadoc.enabled) {
+      if (report !== undefined) {
+        report.reason = verdict.reason
+        report.totalTokens = totalTokens
+        report.savedTokens = evaluation.savedTokensPerTurn
+        report.suffixTokens = evaluation.bustedSuffixTokens
+        report.netBenefit = verdict.netBenefit
+        report.overheadTokens = overheadTokens
+        report.startSeq = draft.startSeq
+        report.endSeq = draft.endSeq
+        report.nodeCount = draft.nodeCount
+        report.mode = draft.mode
+        report.willSummarise = willSummarise
+        report.costTokens = effectiveFoldCost
+        report.absorbed = draft.absorbedBlockIds.length
+      }
       if (!quiet) {
         store.bumpStat('folds_declined')
         deps.log.debug(`fold declined (${verdict.reason}); net=${Math.round(verdict.netBenefit)}`)
@@ -259,6 +311,31 @@ function prepare(
     }
   } else {
     store.bumpStat('folds_forced')
+  }
+
+  if (report !== undefined) {
+    report.reason = force ? 'forced' : 'ok'
+    report.totalTokens = totalTokens
+    report.savedTokens = evaluation.savedTokensPerTurn
+    report.suffixTokens = evaluation.bustedSuffixTokens
+    report.netBenefit = netBenefit({
+      residualTurns,
+      savedTokens: evaluation.savedTokensPerTurn,
+      suffixTokens: evaluation.bustedSuffixTokens,
+      cachePriceRatio: deps.config.cadoc.cachePriceRatio,
+      cacheWriteRatio: deps.config.cadoc.cacheWriteRatio,
+      foldCostTokens: effectiveFoldCost,
+    })
+    report.overheadTokens = overheadTokens
+    report.startSeq = draft.startSeq
+    report.endSeq = draft.endSeq
+    report.nodeCount = draft.nodeCount
+    report.mode = draft.mode
+    report.indexTokens = draft.estimatedTokens
+    report.willSummarise = willSummarise
+    report.transcriptTokens = transcript === undefined ? 0 : estimateTokens(transcript)
+    report.costTokens = effectiveFoldCost
+    report.absorbed = draft.absorbedBlockIds.length
   }
 
   return {
@@ -671,6 +748,130 @@ function commitPendingFold(
   }
   store.bumpStat('fold_speculation_committed')
   return applied
+}
+
+/* ------------------------------------------------------------------------ *
+ * The `ctx_fold` tool: run one fold on demand.
+ *
+ * Folding is otherwise invisible until the numbers line up, which makes it
+ * impossible to test, impossible to demonstrate, and impossible for a user to
+ * reproduce a report. The tool runs the same `prepare` → materialise → commit
+ * path as the automatic trigger; the only thing it adds is a caller.
+ *
+ * It still refuses to write during a turn: a manual fold computes the plan (and
+ * the briefing) now and queues it for the same idle window everything else
+ * uses. A surface write mid-turn would be a different feature with a different
+ * risk profile.
+ * ------------------------------------------------------------------------ */
+
+/** What the `ctx_fold` tool hands back to the model. */
+export interface FoldToolOutcome {
+  text: string
+  queued: boolean
+}
+
+/** Signed token count, so a negative net benefit reads as a loss. */
+function signed(value: number): string {
+  const rounded = Math.round(value)
+  return `${rounded > 0 ? '+' : ''}${formatTokens(rounded)}`
+}
+
+export async function runFoldTool(
+  deps: FoldRunnerDeps,
+  session: FoldableSession,
+  options: { dryRun?: boolean; force?: boolean; summarise?: boolean },
+): Promise<FoldToolOutcome> {
+  const id = String(session.id)
+  const report: FoldReport = {}
+  const wantSummary = options.summarise !== false
+  const prepared = prepare(deps, session, options.force === true, undefined, wantSummary, true, report)
+  const lines: string[] = []
+
+  if (prepared === undefined) {
+    lines.push(`折页不可执行：${report.reason ?? 'unknown'}`)
+    if (report.startSeq !== undefined) {
+      lines.push(`候选区间 seq ${report.startSeq}..${report.endSeq}（${report.nodeCount} 条，${report.mode ?? '-'}）`)
+    }
+    if (report.totalTokens !== undefined) {
+      lines.push(
+        `上下文 ${formatTokens(report.totalTokens)} / 红线 ${formatTokens(report.ceiling ?? 0)}；可省 ${formatTokens(report.savedTokens ?? 0)}，需重写 ${formatTokens(report.suffixTokens ?? 0)}，净收益 ${signed(report.netBenefit ?? 0)} token`,
+      )
+    }
+    lines.push('提示：加 force=true 可跳过经济门控。')
+    return { text: lines.join('\n'), queued: false }
+  }
+
+  const saved = report.savedTokens ?? 0
+  const total = report.totalTokens ?? 0
+  const after = Math.max(0, total - saved)
+  const percent = total > 0 ? Math.max(0, Math.round((1 - after / total) * 100)) : 0
+  lines.push(`区间 seq ${report.startSeq}..${report.endSeq}（${report.nodeCount} 条，${report.mode}）`)
+  lines.push(`上下文 ${formatTokens(total)} → ${formatTokens(after)}（-${percent}%）`)
+  lines.push(
+    prepared.willSummarise
+      ? `摘要：将生成（转录 ${formatTokens(report.transcriptTokens ?? 0)} token，成本估 ${formatTokens(report.costTokens ?? 0)}）`
+      : `摘要：不生成（${prepared.summarySkipReason === 'small' ? '正文太少' : '没有可用模型路由'}）`,
+  )
+  if ((report.absorbed ?? 0) > 0) lines.push(`顺带巩固：吸收 ${report.absorbed} 个旧 checkpoint`)
+
+  if (options.dryRun === true) {
+    lines.push('dry-run：没有写入 surface，也没有调用模型。')
+    return { text: lines.join('\n'), queued: false }
+  }
+  if (hasPending(id)) {
+    lines.push('已经有一个 pending 折页，本轮结束时先落地它；这次不再排队。')
+    return { text: lines.join('\n'), queued: false }
+  }
+
+  const entry = beginPending(id, prepared.draft)
+  if (entry === undefined) {
+    lines.push('排队失败：本会话已有 pending。')
+    return { text: lines.join('\n'), queued: false }
+  }
+
+  if (!prepared.willSummarise) {
+    finishPending(entry, '', 0)
+    lines.push('已排队：本轮结束时写入目录（无摘要）。')
+    return { text: lines.join('\n'), queued: true }
+  }
+
+  const context = session.requestContext?.()
+  const llm = deps.getLlm?.() ?? deps.llm
+  if (llm === undefined || context?.provider === undefined || context.model === undefined) {
+    failPending(entry, 'no route')
+    lines.push('已排队：没有可用模型路由，本轮结束时写入目录。')
+    return { text: lines.join('\n'), queued: true }
+  }
+  try {
+    const request = buildFoldSummaryOptions({
+      provider: String(context.provider),
+      model: String(context.model),
+      digest: prepared.transcript ?? '',
+      maxTokens: SUMMARY_RUNWAY_TOKENS,
+      sessionId: id,
+      signal: entry.controller.signal,
+    })
+    const result = await runSidecar(llm as SidecarLlm, request, SIDECAR_TIMEOUT_MS, entry.controller.signal)
+    const text = result.ok ? result.text.trim() : ''
+    if (text.length === 0) {
+      const reason = result.reason ?? 'empty'
+      failPending(entry, reason)
+      lines.push(`摘要失败（${reason}），已排队：本轮结束时写入目录。`)
+      return { text: lines.join('\n'), queued: true }
+    }
+    const summary = shapeSummary(prepared.draft, text, shadowedTokensOf(prepared.projection, prepared.draft))
+    const costTokens = estimateTokens(prepared.transcript ?? '') + estimateTokens(text) * 3
+    prepared.store.bumpStat('fold_sidecar_tokens_est', costTokens)
+    finishPending(entry, summary, costTokens, result.truncated === true)
+    deps.log.info(`manual fold queued: ${prepared.draft.nodeCount} messages, briefing ${summary.length} chars`)
+    lines.push(`摘要：${summary.length} 字符${result.truncated === true ? '（截断，已保留）' : ''}，成本 ≈ ${formatTokens(costTokens)} token`)
+    lines.push('已排队：本轮结束时落地，不再调用模型。')
+    return { text: lines.join('\n'), queued: true }
+  } catch (error) {
+    failPending(entry, error instanceof Error ? error.message : 'sidecar failed')
+    lines.push('摘要调用出错，已排队：本轮结束时写入目录。')
+    return { text: lines.join('\n'), queued: true }
+  }
 }
 
 /**

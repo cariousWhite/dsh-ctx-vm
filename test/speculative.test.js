@@ -7,7 +7,7 @@ import { Config } from '../lib/config.js'
 import { StoreRegistry } from '../lib/core/store.js'
 import { Logger } from '../lib/log.js'
 import { TrackerRegistry } from '../lib/state.js'
-import { consumePendingFold, foldOnceAsync, startSpeculativeFold } from '../lib/seams/fold-runner.js'
+import { consumePendingFold, foldOnceAsync, runFoldTool, startSpeculativeFold } from '../lib/seams/fold-runner.js'
 import { getPending, hasPending, resetPending, takeSummaryRetry, requestSummaryRetry, setRetryTarget } from '../lib/core/pending.js'
 
 const log = new Logger('silent')
@@ -199,4 +199,63 @@ test('the retry queue only accepts sessions that have something to fix', () => {
   assert.equal(takeSummaryRetry('s1'), true)
   assert.equal(takeSummaryRetry('s1'), false, 'the queue drains once')
   resetPending()
+})
+
+test('ctx_fold dry-run reports the plan without touching anything', async () => {
+  resetPending()
+  const h = harness(proseScenario())
+  try {
+    const before = h.session.all.length
+    const outcome = await runFoldTool({ ...h.deps, llm: summarisingLlm() }, h.session, { dryRun: true })
+    assert.equal(outcome.queued, false)
+    assert.match(outcome.text, /区间 seq \d+\.\.\d+/)
+    assert.match(outcome.text, /dry-run/)
+    assert.equal(h.session.all.length, before, 'no surface write')
+    assert.equal(hasPending('s1'), false, 'nothing queued')
+    assert.equal(h.registry.get('s1').stats()['folds_applied'] ?? 0, 0)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('ctx_fold queues a real fold and the turn end commits it', async () => {
+  resetPending()
+  const llm = summarisingLlm()
+  const h = harness(proseScenario())
+  try {
+    const outcome = await runFoldTool({ ...h.deps, llm }, h.session, {})
+    assert.equal(outcome.queued, true)
+    assert.match(outcome.text, /已排队/)
+    assert.equal(getPending('s1')?.state, 'ready')
+    // Nothing is written until the turn ends: the tool must not fold mid-turn.
+    assert.equal(h.registry.get('s1').stats()['folds_applied'] ?? 0, 0)
+
+    const plan = await consumePendingFold(h.deps, h.session, undefined)
+    assert.ok(plan !== undefined)
+    assert.equal(h.registry.get('s1').stats()['folds_applied'], 1)
+    assert.match(h.session.all.at(-1).data.source.summary, /折页 #1/)
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
+})
+
+test('force skips the economic gate that would otherwise reject the fold', async () => {
+  resetPending()
+  // A gate that never fires: the batch floor is unreachable.
+  const h = harness(proseScenario(), { cadoc: { minBatchTokens: 10_000_000, residualTurns: 1 } })
+  try {
+    const refused = await runFoldTool({ ...h.deps, llm: summarisingLlm() }, h.session, { dryRun: true })
+    assert.equal(refused.queued, false)
+    assert.match(refused.text, /折页不可执行/)
+    assert.match(refused.text, /force=true/)
+
+    const forced = await runFoldTool({ ...h.deps, llm: summarisingLlm() }, h.session, { force: true })
+    assert.equal(forced.queued, true)
+    assert.equal(getPending('s1')?.state, 'ready')
+  } finally {
+    resetPending()
+    h.cleanup()
+  }
 })
