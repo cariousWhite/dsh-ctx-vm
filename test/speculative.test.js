@@ -247,8 +247,12 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     assert.equal(run.data.commandId, done.data.commandId)
     assert.equal(run.data.name, 'ctx-fold')
     assert.equal(done.surfaceOp, undefined)
-    assert.match(done.data.text, /折页 #1/)
-    assert.match(done.data.text, new RegExp(committed.data.source.blockId))
+    // One narrow row: the numbers stay, the prose and the 20-character block
+    // handle do not — they pushed the useful tail past the ellipsis.
+    assert.match(done.data.text, /^折页 #1 · \d+ 条 · \S+→\S+ \(-\d+%\)/)
+    assert.doesNotMatch(done.data.text, /blk_/)
+    // The checkpoint keeps the full description for the dock and for status.
+    assert.match(committed.data.source.summary, /折页 #1: \d+ 条消息, 上下文/)
   } finally {
     resetPending()
     h.cleanup()

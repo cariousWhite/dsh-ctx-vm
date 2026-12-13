@@ -385,6 +385,12 @@ function applyPlan(
   const foldIndex = Number(store.stats()['folds_applied'] ?? 0) + 1
   const percent = before > 0 ? Math.max(0, Math.round((1 - after / before) * 100)) : 0
   const label = `折页 #${foldIndex}: ${plan.nodeCount} 条消息, 上下文 ${formatTokens(before)} → ${formatTokens(after)} (-${percent}%), ${plan.summaryLabel}`
+  // The receipt is one line in a narrow column, and a long label is cut with an
+  // ellipsis — which eats exactly the part worth reading. Keep the numbers, drop
+  // the prose, and name the summary only when it is not the normal case.
+  const receipt =
+    `折页 #${foldIndex} · ${plan.nodeCount} 条 · ${formatTokens(before)}→${formatTokens(after)} (-${percent}%)` +
+    (plan.summaryLabel === 'AI 摘要' ? '' : ` · ${plan.summaryLabel}`)
   const result = commitFold(session, plan, baseline, signal, label)
   if (!result.applied) {
     store.bumpStat('folds_refused')
@@ -433,7 +439,7 @@ function applyPlan(
     session.append('command/done', {
       commandId: receiptId,
       kind: 'success',
-      text: `${label}；原文 ctx_recall({ id: "${plan.blockId}" })`,
+      text: receipt,
     })
   } catch (error) {
     // A receipt must never cost a fold: the checkpoint is the substance.
