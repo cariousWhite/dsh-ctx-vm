@@ -4,7 +4,8 @@
  * The summary is the only place where "how do I release this" survives a fold,
  * so it is treated as a data structure, not as prose:
  *
- * - it has five fixed sections, ordered by what it costs to lose them;
+ * - it has six fixed sections: the narrative of the range first, then the five
+ *   reference sections in order of what it costs to lose them;
  * - trimming drops sections (or whole entries) — never characters — so a cut
  *   can never produce half a command or an unclosed code fence;
  * - consolidation merges sections deterministically — an old summary is never
@@ -14,6 +15,7 @@ import { estimateTokens, truncateToTokens } from './tokens.ts'
 
 /** Section titles, in the order written to the checkpoint. */
 export const SUMMARY_SECTIONS = [
+  'What Happened',
   'Standing State',
   'Procedures & Commands',
   'Decisions & Constraints',
@@ -31,6 +33,7 @@ export type SummarySection = (typeof SUMMARY_SECTIONS)[number]
  */
 const TRIM_ORDER: readonly SummarySection[] = [
   'Files & Symbols',
+  'What Happened',
   'Open Work & Errors',
   'Decisions & Constraints',
   'Standing State',
@@ -43,6 +46,7 @@ const TRIM_ORDER: readonly SummarySection[] = [
  * session is rarely the one still in use.
  */
 const SECTION_CAPS: Readonly<Partial<Record<SummarySection, number>>> = {
+  'What Happened': 12,
   'Standing State': 15,
   'Procedures & Commands': 20,
   'Decisions & Constraints': 20,

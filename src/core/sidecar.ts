@@ -183,8 +183,13 @@ export async function runSidecar(
 /**
  * Instruction for the fold summary.
  *
- * Five fixed sections, ordered by what it costs to lose them. The order is not
- * chronological and not logical — it is by damage:
+ * Six fixed sections. `What Happened` leads because it answers the only question
+ * a reader actually asks — "what happened in this range?" — and because a real
+ * briefing was once returned that could not answer it at all: it listed ports,
+ * paths and constants for a range whose substance was a design argument, and the
+ * user's verdict was "我怎么看上去什么重要的信息都没看到".
+ *
+ * The five reference sections follow in order of what it costs to lose them:
  *
  * 1. `Standing State` — a fold once dropped the name of a long-running reviewer
  *    agent and the next turn spawned a duplicate of it.
@@ -198,12 +203,19 @@ export async function runSidecar(
  *
  * Prohibitions are called out explicitly: a briefing that says only "use CI to
  * publish" leaves the model free to invent the local command as well.
+ *
+ * Two waste modes are named in the rules, both observed in production: repeating
+ * the per-turn system context (working directory, time zone, file policy, GUI
+ * URL, checkout path) spent a third of one briefing's budget telling the reader
+ * what it is told every single turn; and reporting "HEAD 087f1c5, 212 tests" as
+ * though current, when both had moved by the next fold.
  */
 export function foldSummaryInstruction(): string {
   return [
     'You are compressing a transcript that is about to leave the context window.',
     'Write a briefing for the assistant who continues this work, so it can act without re-reading the originals.',
-    'Use exactly these five sections, in this order, with these exact titles:',
+    'Use exactly these six sections, in this order, with these exact titles:',
+    '## What Happened — 3 to 8 bullets, in order: what the user asked for, what was built or decided, and how it ended. Name the artifacts (files, commits, commands, numbers). This is the section that tells a reader whether the thread was lost; make it specific enough that someone who was not there could retell it.',
     '## Standing State — facts that stay true across turns: named subagents and what each is for, background jobs, ports, running processes, and environment or account overrides (for example "the host compactor is off", "the npm account has 2FA enabled", "the running build predates the source change"). Write "none" when nothing stands.',
     '## Procedures & Commands — how to build, test, release, deploy or migrate: the commands themselves, copied verbatim, with the trigger that selects them (a tag, a script, a config file). If the transcript forbids an action, record the prohibition here with its reason: a forbidden command matters as much as an allowed one.',
     '## Decisions & Constraints — what was chosen, with the exact names, constants and paths, and which options were rejected and why.',
@@ -212,8 +224,10 @@ export function foldSummaryInstruction(): string {
     'Rules:',
     '- Copy identifiers verbatim: paths, commands, flags, versions, error codes, config keys. Never translate or paraphrase them.',
     '- Never invent. If the transcript does not say it, it does not belong in the briefing.',
+    '- Do not repeat what the reader is handed every single turn: working directory, operating system, time zone, file policy, GUI URL, checkout path, model name. Mention one only when it changed during this range.',
+    '- Facts that move — HEAD, test counts, ports, PIDs, versions — carry the moment they were true: "HEAD 087f1c5 at the time of this range". Never state them as if current.',
     '- Keep negatives and prohibitions as written; do not soften them into advice.',
-    '- Be terse: aim for 400-700 tokens and never exceed 900. No preamble, no closing remarks.',
+    '- Be terse: aim for 500-800 tokens and never exceed 1000. No preamble, no closing remarks.',
     '',
     'Transcript:',
   ].join('\n')

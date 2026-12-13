@@ -49,14 +49,23 @@ test('empty tool lists are omitted rather than sent as an empty array', () => {
   assert.equal(Object.hasOwn(options, 'tools'), false)
 })
 
-test('the fold instruction asks for the five sections, procedures first among the facts', () => {
+test('the fold instruction asks for the six sections, narrative first', () => {
   const text = foldSummaryInstruction()
   // Markdown, not JSON: a summary full of command lines and code fences breaks
   // JSON parsing and throws away the whole paid answer.
   assert.doesNotMatch(text, /strict JSON/)
-  for (const section of ['Standing State', 'Procedures & Commands', 'Decisions & Constraints', 'Open Work & Errors', 'Files & Symbols']) {
+  for (const section of ['What Happened', 'Standing State', 'Procedures & Commands', 'Decisions & Constraints', 'Open Work & Errors', 'Files & Symbols']) {
     assert.match(text, new RegExp(`^## ${section.replace(/&/g, '\\&')}`, 'm'))
   }
+  // The narrative leads: a briefing that cannot say what happened in the range
+  // has lost the thread no matter how many paths it kept.
+  assert.ok(
+    text.indexOf('## What Happened') < text.indexOf('## Standing State'),
+    'What Happened must come before the reference sections',
+  )
+  // Both waste modes that a real briefing exhibited.
+  assert.match(text, /Do not repeat what the reader is handed every single turn/)
+  assert.match(text, /carry the moment they were true/)
   assert.match(text, /verbatim/i, 'identifiers are copied, not paraphrased')
   assert.match(text, /forbid/i, 'a prohibition is as important as an allowed command')
   assert.match(text, /never invent/i)
