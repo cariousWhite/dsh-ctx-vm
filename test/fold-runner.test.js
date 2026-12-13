@@ -120,7 +120,9 @@ test('a large batch is folded, frozen as a T1 block and cited by its checkpoint'
     assert.equal(block.startSeq, plan.startSeq)
     assert.deepEqual(store.expandBlock(block.id).seqs, plan.shadowedSeqs)
 
-    const checkpoint = h.session.all[h.session.all.length - 1]
+    // The receipt is appended after the checkpoint, so the checkpoint is no
+    // longer the last event; find it by what it is, not by where it sits.
+    const checkpoint = h.session.all.findLast((event) => event.data?.source?.kind === 'ctxvm-checkpoint')
     assert.equal(checkpoint.type, 'user/message')
     assert.equal(checkpoint.data.source.kind, 'ctxvm-checkpoint')
     assert.equal(checkpoint.data.source.blockId, block.id, 'the checkpoint names its block')

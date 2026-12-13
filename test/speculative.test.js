@@ -158,7 +158,7 @@ test('a failed briefing falls back to a directory checkpoint and offers a retry'
     assert.match(plan.summaryLabel, /timeout/)
     // The notice is the only thing a user sees, so it must say what happened:
     // which fold this was and what it did to the prompt.
-    const checkpoint = h.session.all.at(-1)
+    const checkpoint = h.session.all.findLast((event) => event.data?.source?.kind === 'ctxvm-checkpoint')
     assert.match(checkpoint.data.source.summary, /折页 #1/)
     assert.match(checkpoint.data.source.summary, /条消息/)
     assert.match(checkpoint.data.source.summary, /-\d+%/)
@@ -234,7 +234,13 @@ test('ctx_fold queues a real fold and the turn end commits it', async () => {
     const plan = await consumePendingFold(h.deps, h.session, undefined)
     assert.ok(plan !== undefined)
     assert.equal(h.registry.get('s1').stats()['folds_applied'], 1)
-    assert.match(h.session.all.at(-1).data.source.summary, /折页 #1/)
+    const committed = h.session.all.findLast((event) => event.data?.source?.kind === 'ctxvm-checkpoint')
+    assert.match(committed.data.source.summary, /折页 #1/)
+    // The receipt is the last thing in the log, where a reader will see it.
+    const receipt = h.session.all.at(-1)
+    assert.equal(receipt.data.source.kind, 'ctxvm-fold-notice')
+    assert.equal(receipt.data.source.blockId, committed.data.source.blockId)
+    assert.match(receipt.data.content[0].text, /折页 #1/)
   } finally {
     resetPending()
     h.cleanup()

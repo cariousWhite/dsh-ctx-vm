@@ -415,6 +415,27 @@ function applyPlan(
   if (extraCostTokens > 0) store.bumpStat('fold_sidecar_tokens_est', extraCostTokens)
   if (plan.mode === 'aggregate') store.bumpStat('folds_aggregate_mode')
   if (plan.summarised === true) store.bumpStat('folds_summarised')
+
+  // The checkpoint rewrites the *middle* of the transcript, which is the one
+  // place nobody is looking. Without a receipt at the end, a user cannot tell a
+  // fold from the plugin silently eating history, and a model reading the log
+  // later sees a summary it did not ask for. One line, appended last, is the
+  // whole difference.
+  try {
+    session.append(
+      'user/message',
+      {
+        id: `ctxvm-fold-${plan.blockId.slice(4, 20)}`,
+        role: 'user',
+        content: [{ type: 'text', text: `[ctx-vm] ${label}；原文 ctx_recall({ id: "${plan.blockId}" })` }],
+        source: { kind: 'ctxvm-fold-notice', form: 'notice', blockId: plan.blockId },
+      },
+      {},
+    )
+  } catch (error) {
+    // A receipt must never cost a fold: the checkpoint is the substance.
+    deps.log.debug(`fold receipt skipped: ${error instanceof Error ? error.message : 'append failed'}`)
+  }
   deps.log.info(
     `folded ${plan.nodeCount} messages (seq ${plan.startSeq}..${plan.endSeq}) into ${plan.tokens} tokens${plan.summarised === true ? ' (llm summary)' : ''}, block ${plan.blockId}`,
   )
