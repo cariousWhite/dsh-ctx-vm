@@ -102,8 +102,8 @@ test('the plugin activates on a public context and registers its seams', () => {
   const mock = createMock()
   try {
     assert.doesNotThrow(() => apply(mock.ctx, Config({ dbDir: dir })))
-    assert.equal(mock.registeredTools.length, 2)
-    assert.deepEqual(mock.registeredTools.map((tool) => tool.name).sort(), ['ctx_fold', 'ctx_recall'])
+    assert.equal(mock.registeredTools.length, 5)
+    assert.deepEqual(mock.registeredTools.map((tool) => tool.name).sort(), ['ctx_fold', 'ctx_lod1_preview', 'ctx_lod_probe', 'ctx_recall', 'ctx_summary_test'])
     assert.equal(typeof mock.registeredTools[0].output.render, 'function')
     assert.equal(mock.sections.length, 1)
     assert.equal(mock.sections[0].name, PROTOCOL_SECTION)
@@ -124,7 +124,7 @@ test('services that mount later still receive the registrations', () => {
     assert.equal(mock.ctx.injections.length, 2, 'tools and systemPrompt are awaited')
 
     mock.ctx.provide('tools')
-    assert.equal(mock.registeredTools.length, 2, 'ctx_recall and ctx_fold activate when tools appears')
+    assert.equal(mock.registeredTools.length, 5, 'ctx_recall, ctx_fold and ctx_summary_test activate when tools appears')
 
     mock.ctx.provide('systemPrompt')
     assert.equal(mock.sections.length, 1, 'Zone 0 activates when systemPrompt appears')
@@ -140,7 +140,7 @@ test('the protocol note can be disabled by configuration', () => {
   try {
     apply(mock.ctx, Config({ dbDir: dir, zone: { protocolNote: false } }))
     assert.equal(mock.sections.length, 0)
-    assert.equal(mock.registeredTools.length, 2, 'both tools register even with the protocol note off')
+    assert.equal(mock.registeredTools.length, 5, 'every tool registers even with the protocol note off')
   } finally {
     cleanup(dir, mock)
   }

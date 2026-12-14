@@ -53,14 +53,18 @@ export function buildSidecarOptions(input: SidecarInput): Record<string, unknown
 }
 
 /**
- * Default side-chain deadline.
+ * Default side-chain deadline: one minute.
  *
- * The sidecar only ever runs from the idle hook, is bound to the caller's
- * `signal`, and is aborted the moment the user speaks, so a longer deadline
- * costs latency nobody waits for. 15s was tight enough that a real fold timed
- * out mid-summary and fell back to the deterministic directory.
+ * The sidecar runs from the idle hook, is bound to the caller's `signal`, and is
+ * aborted the moment the user speaks, so the deadline only bounds a window
+ * nobody is waiting in. Two real measurements set it: 15s timed out mid-summary
+ * and 25s timed out on a 14k token transcript, both silently falling back to the
+ * deterministic directory — the one outcome a fold must never reach quietly.
+ *
+ * Past this the briefing is reported as failed rather than degraded in silence:
+ * the fold receipt says `AI 摘要失败：timeout`, and the test tool says so too.
  */
-export const SIDECAR_TIMEOUT_MS = 25_000
+export const SIDECAR_TIMEOUT_MS = 60_000
 
 /**
  * Output ceiling for one summary request.
@@ -246,6 +250,11 @@ export interface FoldSummaryInput {
   sessionId?: string
   reasoningEffort?: string
   signal?: AbortSignal
+  /**
+   * Instruction to send instead of the shipped one. Only the prompt test uses
+   * this: a variant that cannot be swapped cannot be compared.
+   */
+  instruction?: string
 }
 
 /**
@@ -261,7 +270,7 @@ export function buildFoldSummaryOptions(input: FoldSummaryInput): Record<string,
   return {
     provider: input.provider,
     model: input.model,
-    messages: [{ role: 'user', content: [{ type: 'text', text: `${foldSummaryInstruction()}\n${input.digest}` }] }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: `${input.instruction ?? foldSummaryInstruction()}\n${input.digest}` }] }],
     ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
     ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),

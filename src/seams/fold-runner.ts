@@ -15,6 +15,8 @@ import type { TrackerRegistry } from '../state.ts'
 import { FOLD_SUMMARY_INSTRUCTION, SIDECAR_TIMEOUT_MS, SUMMARY_RUNWAY_TOKENS, buildFoldSummaryOptions, runSidecar } from '../core/sidecar.ts'
 import { estimateTokens } from '../core/tokens.ts'
 import { buildSummaryTranscript } from '../core/transcript.ts'
+import { buildProseTranscript } from '../core/prose-transcript.ts'
+import { renderToolAppendix, toolErrors, toolSignatures } from '../core/tool-index.ts'
 import {
   abortPending,
   beginPending,
@@ -30,6 +32,9 @@ import {
   type PendingFold,
 } from '../core/pending.ts'
 import { capSummaryPriority, mergeSummarySections } from '../core/checkpoint.ts'
+import { checkSummary, verdict, type CheckResult } from '../core/summary-checks.ts'
+import { resolveAnyVariant } from '../core/prompt-files.ts'
+import { buildLod1Card, type Lod1Stats } from '../core/lod1.ts'
 import { captureBaseline, commitFold, materializeFold, planFoldDraft, type FoldDraft, type FoldSource } from '../core/fold.ts'
 import { renderFoldFooter, standingStateLine } from '../core/fold.ts'
 import { evaluateGate, baseHeavy, effectiveResidualTurns, netBenefit } from '../core/gate.ts'
@@ -1116,4 +1121,187 @@ export function installFoldRunner(ctx: Context, deps: FoldRunnerDeps): () => voi
  */
 export function summaryTranscriptOf(source: FoldSource, draft: FoldDraft): string {
   return buildSummaryTranscript(source, draft)
+}
+
+/** What a dry summary run produced, with the evidence a prompt edit needs. */
+export interface SummaryTestOutcome {
+  /** The briefing exactly as the model returned it. */
+  text: string
+  /** The deterministic appendix appended after it. */
+  appendix?: string
+  /** Which prompt variant asked for it. */
+  variant: string
+  /** Size of what the model read. */
+  transcriptTokens: number
+  /** Size of what it wrote. */
+  summaryTokens: number
+  /** Size of the appendix this module produced. */
+  appendixTokens?: number
+  /** Why there is no briefing, when there is none. */
+  reason?: string
+  checks: CheckResult[]
+  verdict: string
+  /** Range the transcript came from, for reproducing the run. */
+  range?: { startSeq: number; endSeq: number; nodes: number }
+}
+
+export interface SummaryTestOptions {
+  variant?: string
+  /** Constants the model is handed every turn; repeats of these are a failure. */
+  envEcho?: string[]
+  /** Skip the transaction: default true, and there is no way to commit here. */
+  force?: boolean
+  /**
+   * How long the test may wait for the model, in ms.
+   *
+   * A fold may not wait: it holds a turn boundary, so 15s is already generous.
+   * A test may wait as long as it likes — it commits nothing — and a real 14k
+   * token transcript routinely blew straight through the fold's timeout.
+   */
+  timeoutMs?: number
+  /**
+   * Output ceiling for the test answer, in tokens.
+   *
+   * This is not the fold's runway. The runway is a runaway guard sized for a
+   * 700 token briefing, and it counts reasoning tokens too, so a prompt that
+   * asks for a rich card spends the whole guard thinking and the answer is cut
+   * to nothing. A test is measuring the prompt, not protecting a turn boundary.
+   */
+  maxTokens?: number
+  /** Reasoning effort for the test call; omitted means the provider default. */
+  reasoningEffort?: string
+}
+
+/**
+ * Default budget for one test run: the same minute a fold gets.
+ *
+ * A test and a fold should fail at the same point, or the test stops predicting
+ * the thing it exists to predict.
+ */
+export const SUMMARY_TEST_TIMEOUT_MS = SIDECAR_TIMEOUT_MS
+
+/**
+ * Output ceiling for a test answer.
+ *
+ * Deliberately far above the production runway: the runway exists to stop a
+ * runaway generation inside a turn boundary, while a test is trying to find out
+ * how good the prompt can get. Reasoning tokens count against this ceiling on
+ * this provider, and a rich prompt spends thousands of them before writing the
+ * first word.
+ */
+export const SUMMARY_TEST_MAX_TOKENS = 64_000
+
+/** One dry LOD1 fold: the card it would write, and what it would cost. */
+export interface Lod1PreviewOutcome {
+  text: string
+  stats: Lod1Stats
+  range: { startSeq: number; endSeq: number; nodes: number }
+}
+
+/**
+ * Render the deterministic fold for the current range without committing it.
+ *
+ * The card, the stats and the range come from the same planning pass a real fold
+ * uses, so the numbers a preview reports are the numbers the fold would produce.
+ * Nothing is written: no surface event, no archive, no counter.
+ */
+export function previewLod1(deps: FoldRunnerDeps, session: FoldableSession): Lod1PreviewOutcome | undefined {
+  const prepared = prepare(deps, session, true, undefined, false)
+  if (prepared === undefined) return undefined
+  const card = buildLod1Card(session, prepared.draft)
+  return { ...card, range: { startSeq: prepared.draft.startSeq, endSeq: prepared.draft.endSeq, nodes: prepared.draft.nodeCount } }
+}
+
+/**
+ * The fold minus the fold: build the same transcript a real fold would send,
+ * ask the model, and judge the answer — without projecting, archiving, writing
+ * the surface or touching any counter.
+ *
+ * The point is the prompt, not the plumbing. A briefing is one paid call whose
+ * output every later turn reads, so the only way to tune its instruction is to
+ * run the real model on the real transcript and hold the answer to a contract.
+ * Nothing here is a fold: the session is unchanged whatever comes back.
+ */
+export async function summariseOnly(
+  deps: FoldRunnerDeps,
+  session: FoldableSession,
+  options?: SummaryTestOptions,
+): Promise<SummaryTestOutcome> {
+  const variant = resolveAnyVariant(options?.variant)
+  const context = session.requestContext?.()
+  const llm = deps.getLlm?.() ?? deps.llm
+  const prepared = prepare(deps, session, options?.force !== false, undefined, true)
+  const empty = (reason: string): SummaryTestOutcome => ({
+    text: '',
+    variant: variant.id,
+    transcriptTokens: 0,
+    summaryTokens: 0,
+    reason,
+    checks: [],
+    verdict: 'SKIP',
+  })
+  if (prepared === undefined) return empty('nothing to fold: no settled range is currently foldable')
+  // Prose only: the measured content of a range after reasoning, tool results,
+  // tool arguments and injected reminders are dropped. A real 226k token range
+  // is ~17k tokens of prose, which is one request and loses nothing that was
+  // said.
+  const transcript = buildProseTranscript(session, prepared.draft)
+  const transcriptTokens = estimateTokens(transcript)
+  if (llm === undefined) return { ...empty('no llm route: the host exposes no model to summarise with'), transcriptTokens }
+
+  const request = buildFoldSummaryOptions({
+    provider: String(context?.provider),
+    model: String(context?.model),
+    digest: transcript,
+    maxTokens: options?.maxTokens ?? SUMMARY_TEST_MAX_TOKENS,
+    sessionId: String(session.id),
+    instruction: variant.instruction(),
+    ...(options?.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+  })
+  const started = Date.now()
+  const limitMs = options?.timeoutMs ?? SUMMARY_TEST_TIMEOUT_MS
+  const result = await runSidecar(llm as SidecarLlm, request, limitMs, undefined)
+  const text = result.ok ? result.text.trim() : ''
+  if (text.length === 0) {
+    // A timeout is the one failure that must be loud: the same input produced a
+    // briefing in a copy of this run, so silence would look like a bad prompt
+    // rather than a deadline that is too short for the range.
+    const reason =
+      result.reason === 'timeout'
+        ? `timeout after ${Math.round(limitMs / 1_000)}s on a ${transcriptTokens} token transcript — a real fold would fall back to a directory and its receipt would read "AI 摘要失败：timeout"`
+        : (result.reason ?? 'empty summary')
+    return {
+      ...empty(reason),
+      transcriptTokens,
+      range: { startSeq: prepared.draft.startSeq, endSeq: prepared.draft.endSeq, nodes: prepared.draft.nodeCount },
+    }
+  }
+  // The commands are not the model's job: they are rebuilt from the event log
+  // and appended verbatim, so a briefing can never paraphrase a command wrong.
+  const appendix = renderToolAppendix({
+    signatures: toolSignatures(session, prepared.draft),
+    errors: toolErrors(session, prepared.draft),
+  })
+  const card = appendix.length === 0 ? text : `${text}\n\n${appendix}`
+  // The model is judged on what it wrote; the appendix only counts for coverage,
+  // because a fact that survived in our own verbatim list did survive.
+  const checks = checkSummary(text, {
+    sections: variant.sections,
+    hardCapTokens: variant.hardCapTokens,
+    transcript,
+    card,
+    ...(options?.envEcho === undefined ? {} : { envEcho: options.envEcho }),
+  })
+  deps.log.debug(`summary test ${variant.id}: ${verdict(checks)} in ${Date.now() - started}ms`)
+  return {
+    text: card,
+    ...(appendix.length === 0 ? {} : { appendix }),
+    variant: variant.id,
+    transcriptTokens,
+    summaryTokens: estimateTokens(text),
+    appendixTokens: estimateTokens(appendix),
+    checks,
+    verdict: verdict(checks),
+    range: { startSeq: prepared.draft.startSeq, endSeq: prepared.draft.endSeq, nodes: prepared.draft.nodeCount },
+  }
 }

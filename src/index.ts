@@ -23,6 +23,9 @@ import { abortPending, clearPending } from './core/pending.ts'
 import { installSessionEvents } from './seams/session-events.ts'
 import { installRecallTool } from './seams/tools-recall.ts'
 import { installFoldTool } from './seams/tools-fold.ts'
+import { installSummaryTestTool } from './seams/tools-summary-test.ts'
+import { installLodProbeTool } from './seams/tools-lod-probe.ts'
+import { installLod1PreviewTool } from './seams/tools-lod1-preview.ts'
 import { installZone0 } from './seams/zone0.ts'
 import { TrackerRegistry } from './state.ts'
 
@@ -185,6 +188,37 @@ export function apply(ctx: Context, rawConfig: CtxVmConfig): void {
       // The same fold the idle hook runs, with a caller: testing a threshold is
       // impossible, testing a tool is not.
       installFoldTool(scope, {
+        config,
+        registry,
+        trackers,
+        log,
+        getLlm: resolveLlm,
+        diag: (text: string) => diagLine(registry.directory, text),
+      })
+      // The same summariser, stopped one step short of the fold: the only way to
+      // tune a prompt is to run the real model on the real transcript and judge
+      // the answer without rewriting a session each time.
+      installSummaryTestTool(scope, {
+        config,
+        registry,
+        trackers,
+        log,
+        getLlm: resolveLlm,
+        diag: (text: string) => diagLine(registry.directory, text),
+      })
+      // The layered-engine assumptions, proved by one restart instead of argued
+      // about: record survives, surface stays isolated, hash stays byte-stable.
+      installLodProbeTool(scope, {
+        config,
+        registry,
+        trackers,
+        log,
+        getLlm: resolveLlm,
+        diag: (text: string) => diagLine(registry.directory, text),
+      })
+      // The deterministic fold, measured before it is committed: ratio, cost,
+      // images captured, operations anchored.
+      installLod1PreviewTool(scope, {
         config,
         registry,
         trackers,

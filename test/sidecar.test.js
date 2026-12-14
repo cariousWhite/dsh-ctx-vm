@@ -1,12 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildSidecarOptions, foldSummaryInstruction, runSidecar, SUMMARY_RUNWAY_TOKENS } from '../lib/core/sidecar.js'
+import { buildSidecarOptions, foldSummaryInstruction, runSidecar, SUMMARY_RUNWAY_TOKENS, SIDECAR_TIMEOUT_MS } from '../lib/core/sidecar.js'
 
 test('the summary runway stays out of reach of an honest answer', () => {
   // Regression: it was halved to 4000 to "match the instruction", which cut
   // briefings mid-sentence and made a paid summary unusable. There is no budget
   // here, only a guard against a runaway generation.
   assert.ok(SUMMARY_RUNWAY_TOKENS >= 8_000, `runway is ${SUMMARY_RUNWAY_TOKENS}`)
+})
+
+test('the sidecar deadline is long enough for a real transcript', () => {
+  // Two measurements, both ending in silence: 15s and 25s each expired on a real
+  // range and the fold fell back to a directory without saying so. A deadline
+  // that a real transcript cannot meet is a deadline that hides failures.
+  assert.ok(SIDECAR_TIMEOUT_MS >= 60_000, `deadline is ${SIDECAR_TIMEOUT_MS}ms`)
 })
 
 // Real message objects: the prefix must be passed through untouched, because a
