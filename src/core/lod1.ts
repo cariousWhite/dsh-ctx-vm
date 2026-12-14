@@ -26,6 +26,8 @@ import type { FoldDraft, FoldSource } from './fold.ts'
 export interface OpsCall {
   seq: number
   turn: number
+  /** Tool name, so one action can be matched to the line that already reports it. */
+  tool: string
   /** `write` changed state, `read` only looked. */
   kind: 'write' | 'read'
   /** Normalised signature, e.g. `patch src/auth.ts` or `$ node --test test/`. */
@@ -119,14 +121,30 @@ export function classifyCall(name: string, args: Record<string, unknown>): 'writ
 }
 
 /** Outcome marker for one call, from its paired tool result when present. */
-function outcomeOf(text: string | undefined): string | undefined {
-  if (text === undefined) return undefined
+/**
+ * Outcome of one call, from its paired result.
+ *
+ * The harness marks failures explicitly (`isError`), so the text is only mined
+ * for *which* failure. Guessing from text alone matched ordinary words: a doc
+ * listing once came back as `-> ENVIRONMENT` because it starts with E.
+ */
+function outcomeOf(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  let text = raw
+  let isError = false
+  try {
+    const parsed = JSON.parse(raw) as { text?: unknown; isError?: unknown }
+    text = typeof parsed.text === 'string' ? parsed.text : ''
+    isError = parsed.isError === true
+  } catch {
+    // Old shape: plain text without the flag.
+  }
   const exit = /exit code:?\s*(-?\d+)/i.exec(text)
   if (exit?.[1] !== undefined) return `exit ${exit[1]}`
-  const code = /\b(E[A-Z0-9]{2,})\b/.exec(text)
+  if (!isError) return undefined
+  const code = /\b(E[A-Z]{1,6}\d{0,3})\b/.exec(text)
   if (code?.[1] !== undefined) return code[1]
-  if (/\b(?:error|failed|denied|not found)\b/i.test(text)) return 'failed'
-  return undefined
+  return 'failed'
 }
 
 /** Every tool call of the range, in order, with its outcome. */
@@ -143,8 +161,12 @@ export function callsOf(source: FoldSource, draft: FoldDraft): OpsCall[] {
     const text = Array.isArray(content)
       ? content.map((block) => (typeof block === 'object' && block !== null && typeof (block as { text?: unknown }).text === 'string' ? (block as { text: string }).text : '')).join(' ')
       : ''
-    const id = typeof data.toolCallId === 'string' ? data.toolCallId : undefined
-    if (id !== undefined) results.set(id, text)
+    // The harness stores the pairing id on the message, not on the envelope:
+    // reading the envelope alone silently produced an empty outcome map.
+    const message = (data as { message?: { toolCallId?: unknown } }).message
+    const rawId = data.toolCallId ?? message?.toolCallId
+    const id = typeof rawId === 'string' ? rawId : undefined
+    if (id !== undefined) results.set(id, JSON.stringify({ text, isError: (data.message as { isError?: unknown } | undefined)?.isError === true }))
   }
   const calls: OpsCall[] = []
   for (const seq of rangeSeqs(draft)) {
@@ -167,11 +189,13 @@ export function callsOf(source: FoldSource, draft: FoldDraft): OpsCall[] {
     // — their tool name plus path already is the description.
     const intentRaw = args['description'] ?? args['purpose'] ?? args['intent'] ?? args['summary']
     const intent = typeof intentRaw === 'string' && intentRaw.trim().length > 0 ? intentRaw.trim().replace(/\s+/g, ' ') : undefined
-    const outcome = typeof data.callId === 'string' ? outcomeOf(results.get(data.callId)) : undefined
+    const rawCall = (event.data as { callId?: unknown }).callId ?? (event.data as { message?: { toolCallId?: unknown } }).message?.toolCallId
+    const outcome = typeof rawCall === 'string' ? outcomeOf(results.get(rawCall)) : undefined
     const resource = resourceOf(name, args)
     calls.push({
       seq,
       turn: Number((event.data as { turn?: unknown }).turn ?? 0),
+      tool: name,
       kind: classifyCall(name, args),
       signature,
       ...(intent === undefined ? {} : { intent }),
@@ -307,7 +331,7 @@ export function buildLod1Card(source: FoldSource, draft: FoldDraft): Lod1Card {
       const key = `${label}${target}`
       const entry = grouped.get(key) ?? { count: 0 }
       entry.count += 1
-      if (entry.outcome === undefined && call.outcome !== undefined) entry.outcome = call.outcome
+      if (call.outcome !== undefined) entry.outcome = call.outcome
       grouped.set(key, entry)
     }
     const parts = [...grouped.entries()].slice(0, 4).map(([label, entry]) => {
@@ -351,7 +375,10 @@ export function buildLod1Card(source: FoldSource, draft: FoldDraft): Lod1Card {
   const emittedImages = new Set<number>()
   // Write-class calls that arrived since the last assistant reply.
   const pendingOps: OpsCall[] = []
-  const writes = calls.filter((call) => call.kind === 'write')
+  // Tools whose text already appears as a [To-*] line must not also become an
+  // anchor: one action, one line.
+  const SENT = new Set(['subagent', 'subagent_fork', 'send_message', 'schedule_create'])
+  const writes = calls.filter((call) => call.kind === 'write' && !SENT.has(call.tool))
   let writeCursor = 0
   for (const item of timeline) {
     const block = item.block
@@ -402,6 +429,13 @@ export function buildLod1Card(source: FoldSource, draft: FoldDraft): Lod1Card {
   }
   // Images in turns that produced no prose still deserve a line.
   for (const [seq, pending] of imageLines) if (!emittedImages.has(seq)) lines.push(...pending)
+  // Operations after the last assistant reply still happened: an unflushed tail
+  // is a whole batch of state changes that silently left the card.
+  while (writeCursor < writes.length) {
+    pendingOps.push(writes[writeCursor] as OpsCall)
+    writeCursor += 1
+  }
+  if (pendingOps.length > 0) lines.push(anchorOf(pendingOps.splice(0, pendingOps.length)))
 
   const manifest = [...reads.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))

@@ -1,5 +1,30 @@
 # dsh-ctx-vm
 
+> ## ⚠️ 已停止维护 · No longer maintained
+>
+> **本插件正在进行大幅重构，当前版本停止维护，请勿安装或依赖。**
+>
+> 重构的原因：本项目在真实会话上实测发现，当前架构的压缩输入只覆盖原始内容的
+> 一小部分（思考、工具调用参数、工具结果合计约占 90%），摘要因此反复丢失关键事实；
+> 而宿主本身已经无损保存了全部原文。新的架构不再复制历史，而是**只存指针、按需回读**。
+>
+> **替代方案：作者将另开一个采用新架构的上下文管理插件（新仓库、新包名）。**
+> 届时会在本仓库 README 顶部给出链接。在此之前，请勿在重要会话中使用本插件。
+>
+> 仓库保留只读，作为旧架构与实测数据的记录。
+>
+> ---
+>
+> **This plugin is no longer maintained.**
+>
+> A rewrite is in progress and this version must not be installed or relied on.
+> Measurements on real sessions showed the current pipeline feeds the summariser only
+> a fraction of the original content, while the host already keeps every event
+> losslessly — so the new architecture stores pointers and reads originals on demand
+> instead of duplicating history. A successor plugin with a new package name will be
+> published separately and linked here. The repository stays read-only as a record of
+> the old architecture and the measurements behind this decision.
+
 面向 [DeepSeek Harness](https://harness.deepseek.com)（DSH）的虚拟上下文内存插件。
 
 ## 装上之后，长会话直接获得三项收益：

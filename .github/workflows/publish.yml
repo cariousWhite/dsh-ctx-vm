@@ -42,3 +42,16 @@ jobs:
 
       # `prepare` builds lib/, `prepublishOnly` runs the suite: 186 assertions.
       - run: npm publish --provenance --access public
+
+      # This release is the tombstone: the package is discontinued and the
+      # replacement will be published under a new name. Deprecating here rather
+      # than by hand means the warning cannot be forgotten, and it lands in the
+      # same run that publishes the README notice.
+      #
+      # `continue-on-error` because deprecation must never turn a successful
+      # publish into a failed workflow: the version is already on npm, and a
+      # missing warning is recoverable while a red build invites a re-tag of a
+      # version npm will never accept again.
+      - name: Deprecate the package
+        continue-on-error: true
+        run: npm deprecate "dsh-ctx-vm@*" "已停止维护，请勿使用。作者将以新架构另发替代插件 — discontinued, use the successor instead"

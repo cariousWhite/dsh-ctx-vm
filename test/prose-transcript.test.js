@@ -34,6 +34,8 @@ const draft = {
     { seq: 5, turn: 3, role: 'tool' },
   ],
   shadowedSeqs: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  startSeq: 1,
+  endSeq: 9,
 }
 
 test('the transcript is prose, in full, and nothing else', () => {
@@ -61,8 +63,9 @@ test('a command signature is recognisable, not a dump of the script', () => {
   assert.equal(heredoc, '$ node --test test/ 2>&1')
   assert.equal(signatureOf('apply_patch', { input: '*** Begin Patch\n*** Update File: src/core/fold.ts\n' }), 'patch src/core/fold.ts')
   assert.equal(signatureOf('read', { path: 'src/index.ts' }), 'read src/index.ts')
-  // An unknown tool with nothing recognisable earns no line.
-  assert.equal(signatureOf('curl', { url: 'https://example.com' }), undefined)
+  // Every tool yields a signature: an unsigned call is one the card forgets.
+  assert.equal(signatureOf('curl', { url: 'https://example.com' }), 'curl https://example.com')
+  assert.equal(signatureOf('mystery', {}), 'mystery')
 })
 
 test('signatures carry how often, and when', () => {

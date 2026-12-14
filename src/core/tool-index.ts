@@ -89,13 +89,21 @@ export function signatureOf(name: string, args: Record<string, unknown>): string
     const first = Object.entries(args).find(([, value]) => typeof value === 'string')
     return first === undefined ? name : `${name} ${String(first[1]).slice(0, 40)}`
   }
-  return undefined
+  // Every tool must yield a signature: an unsigned call is a call the card
+  // silently forgets. Fall back to the tool's own name plus its first string
+  // argument, which is the closest thing to a target it has.
+  const first = Object.entries(args).find(([, value]) => typeof value === 'string' && value.trim().length > 0)
+  if (first === undefined) return name
+  const text = String(first[1]).replace(/\s+/g, ' ').trim()
+  return `${name} ${text.length > 60 ? `${text.slice(0, 57)}…` : text}`
 }
 
 /** Every tool call in the range, grouped by signature. */
 export function toolSignatures(source: FoldSource, draft: FoldDraft): ToolSignature[] {
   const grouped = new Map<string, { count: number; turns: number[]; seqs: number[] }>()
-  for (const seq of draft.shadowedSeqs) {
+  // `shadowedSeqs` holds surface nodes, and a tool call is never one of those:
+  // scanning it finds nothing in a real session.
+  for (let seq = draft.startSeq; seq <= draft.endSeq; seq++) {
     const event = source.eventAt(seq)
     if (event === undefined || event.type !== 'tool/call') continue
     const data = event.data as { name?: unknown; arguments?: unknown }

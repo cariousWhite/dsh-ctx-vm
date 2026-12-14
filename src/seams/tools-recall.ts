@@ -32,6 +32,7 @@ export const PARAMETERS: Record<string, unknown> = {
   required: [],
   properties: {
     id: { type: 'string', description: 'Handle from an object card: "obj:<hash>" or a block id "blk_<hash>".' },
+    seq: { type: 'string', description: 'Raw event sequence or range, e.g. "19741" or "17093..17100". Returns the original events verbatim, including reasoning and tool output that a fold dropped, and returns real image blocks for image events.' },
     query: { type: 'string', description: 'Keywords, a file path, a symbol or an error code to search the archive.' },
     offset: { type: 'integer', description: '1-based first line of the page. Defaults to 1.' },
     limit: { type: 'integer', description: `Lines per page. Defaults to ${DEFAULT_LIMIT}, maximum ${MAX_LIMIT}.` },
@@ -62,6 +63,8 @@ const OUTPUT_SCHEMA: Record<string, unknown> = {
 /** Normalized arguments. */
 export interface RecallArgs {
   id?: string
+  /** Raw event sequence or range; the only entry point that needs no archive. */
+  seq?: string
   query?: string
   offset?: number
   /** Return the live zone breakdown and fold counters instead of a page. */
@@ -87,6 +90,8 @@ export interface RecallValue {
   totalLines: number
   truncated: boolean
   text: string
+  /** Real image attachments carried by a seq recall, so vision survives the fold. */
+  images?: SeqImage[]
 }
 
 /**
@@ -233,9 +238,10 @@ export function recall(registry: StoreRegistry, sessionId: string, args: RecallA
   const hasId = typeof args.id === 'string' && args.id.length > 0
   const hasQuery = typeof args.query === 'string' && args.query.length > 0
   const hasRetry = args.retry === 'summary'
-  const entries = [hasId, hasQuery, args.status === true, args.list === true, hasRetry].filter(Boolean).length
+  const hasSeq = typeof args.seq === 'string' && args.seq.trim().length > 0
+  const entries = [hasId, hasQuery, hasSeq, args.status === true, args.list === true, hasRetry].filter(Boolean).length
   if (entries > 1) {
-    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass exactly one of: id, query, status, list, retry.' }
+    return { kind: 'invalid', id: '', lines: 0, totalLines: 0, truncated: false, text: 'Pass exactly one of: id, query, seq, status, list, retry.' }
   }
   // grep and its context knobs address one handle; without an id there is
   // nothing to search, and the generic message would hide that.
@@ -396,7 +402,12 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
         const start = typeof asked === 'number' ? asked : 1
         const next = start + result.lines
         const header = `${result.kind} ${result.id} —lines ${result.lines}/${result.totalLines}${result.truncated ? ` (page ${start}-${next - 1}; next offset=${next})` : ''}`
-        return [{ type: 'text', text: `${header}\n${result.text}` }]
+        const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: `${header}\n${result.text}` }]
+        // An image comes back as an image: a description of a screenshot is not a screenshot.
+        for (const image of result.images ?? []) {
+          blocks.push({ type: 'image', attachment: { attachmentId: image.attachmentId, mediaType: image.mediaType } })
+        }
+        return blocks as never
       },
     },
     execute: async (args: unknown, exec: { agent?: { session?: { id: unknown } } }): Promise<RecallValue> => {
@@ -404,6 +415,25 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
       if (session === undefined) throw new Error('ctx_recall requires an owning agent session')
       const run = (query: string): RecallValue =>
         recall(deps.registry, String(session.id), { ...((args ?? {}) as RecallArgs), query }, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
+      const askedSeq = (args as { seq?: unknown } | undefined)?.seq
+      if (typeof askedSeq === 'string' && askedSeq.trim().length > 0) {
+        // Raw history by sequence: the harness log is the source of truth, so this
+        // needs no archive, no block and no fold.
+        const read = readSeq(session, askedSeq, MAX_LIMIT)
+        const body = read.events.map((event) => `seq=${event.seq} ${event.type}\n${event.text}`).join('\n\n')
+        const notes: string[] = []
+        if (read.missing.length > 0) notes.push(`not in this session: ${read.missing.join(', ')}`)
+        if (read.images.length > 0) notes.push(`${read.images.length} image attachment(s) returned as images`)
+        return {
+          kind: read.events.length > 0 ? 'seq' : 'missing',
+          id: askedSeq,
+          lines: read.events.length,
+          totalLines: read.events.length,
+          truncated: false,
+          text: [body, ...notes].filter((part) => part.length > 0).join('\n\n'),
+          ...(read.images.length === 0 ? {} : { images: read.images }),
+        }
+      }
       const value = recall(deps.registry, String(session.id), (args ?? {}) as RecallArgs, session, deps.zone, deps.getLlm, deps.configView, deps.promptView)
       // A lexical index answers identifiers perfectly and concepts badly. Only a
       // zero-hit search is worth one small side request: a hit already succeeded,
@@ -424,6 +454,98 @@ export function installRecallTool(ctx: Context, deps: { registry: StoreRegistry;
 
 /** Expansion budget: short enough to sit inside an ordinary tool call. */
 const EXPAND_TIMEOUT_MS = 3_000
+
+/** One original event, rendered for a model that will read it. */
+export interface SeqEventView {
+  seq: number
+  type: string
+  text: string
+}
+
+/** An image carried by a recalled event, handed back as a real attachment. */
+export interface SeqImage {
+  seq: number
+  attachmentId: string
+  mediaType: string
+}
+
+/**
+ * Parse `"17"`, `"17..25"` or `"17,19"` into a bounded list of seqs.
+ *
+ * A recall is a deliberate read of history, so the range is clamped rather than
+ * trusted: one call must never page a hundred thousand events into the context.
+ */
+export function parseSeqSpec(spec: string, max = MAX_LIMIT): number[] {
+  const seqs: number[] = []
+  for (const part of spec.split(',')) {
+    const piece = part.trim()
+    if (piece.length === 0) continue
+    const range = /^(\d+)\s*\.\.\s*(\d+)$/.exec(piece)
+    if (range !== null) {
+      const from = Number(range[1])
+      const to = Number(range[2])
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue
+      for (let seq = from; seq <= to && seqs.length < max; seq++) seqs.push(seq)
+      continue
+    }
+    const single = Number(piece)
+    if (Number.isFinite(single) && single >= 0 && seqs.length < max) seqs.push(single)
+  }
+  return seqs
+}
+
+/** Text of one event's message content, including blocks a fold would have dropped. */
+function eventText(data: unknown): string {
+  if (typeof data !== 'object' || data === null) return ''
+  const record = data as { message?: { content?: unknown }; content?: unknown }
+  const content = record.message?.content ?? record.content
+  if (!Array.isArray(content)) return JSON.stringify(data).slice(0, 2_000)
+  const parts: string[] = []
+  for (const block of content) {
+    if (typeof block !== 'object' || block === null) continue
+    const typed = block as { type?: unknown; text?: unknown }
+    const label = typeof typed.type === 'string' ? typed.type : 'block'
+    if (typeof typed.text === 'string' && typed.text.length > 0) parts.push(`[${label}] ${typed.text}`)
+    else parts.push(`[${label}]`)
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Read raw events by seq — the load-bearing half of "nothing is ever lost".
+ *
+ * A fold removes events from the model's view, never from the harness log. This
+ * is how a reader gets them back: verbatim reasoning, verbatim tool output, and
+ * image attachments as attachments rather than as a description of themselves.
+ */
+export function readSeq(session: unknown, spec: string, limit = MAX_LIMIT): { events: SeqEventView[]; images: SeqImage[]; missing: number[] } {
+  const view = session as { eventAt?: (seq: number) => { type?: unknown; data?: unknown } | undefined }
+  const seqs = parseSeqSpec(spec, limit)
+  const events: SeqEventView[] = []
+  const images: SeqImage[] = []
+  const missing: number[] = []
+  for (const seq of seqs) {
+    const event = view.eventAt?.(seq)
+    if (event === undefined) {
+      missing.push(seq)
+      continue
+    }
+    const type = typeof event.type === 'string' ? event.type : '?'
+    events.push({ seq, type, text: eventText(event.data) })
+    const data = event.data as { message?: { content?: unknown }; content?: unknown } | undefined
+    const content = data?.message?.content ?? data?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (typeof block !== 'object' || block === null) continue
+      const record = block as { type?: unknown; attachment?: { attachmentId?: unknown; mimeType?: unknown; mediaType?: unknown } }
+      if (record.type !== 'image') continue
+      const id = record.attachment?.attachmentId
+      if (typeof id !== 'string') continue
+      images.push({ seq, attachmentId: id, mediaType: String(record.attachment?.mimeType ?? record.attachment?.mediaType ?? 'image/png') })
+    }
+  }
+  return { events, images, missing }
+}
 
 /**
  * Rewrite a query that matched nothing into a few lexical alternatives.
